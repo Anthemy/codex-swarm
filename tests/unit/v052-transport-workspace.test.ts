@@ -1,0 +1,672 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AuthTokenService } from "../../src/engine/auth-tokens.js";
+import { LifecycleManager } from "../../src/engine/lifecycle-manager.js";
+import { MentionRouter } from "../../src/engine/mention-router.js";
+import {
+  buildWorkerAssignmentHeader,
+  buildWorkerDeveloperInstructions
+} from "../../src/engine/worker-transport.js";
+import { WorkspaceManager } from "../../src/engine/workspace-manager.js";
+import { WorkspaceOps } from "../../src/engine/workspace-ops.js";
+import { AppServerClient } from "../../src/protocol/app-server-client.js";
+import type { TransportAdapter } from "../../src/protocol/transport.js";
+import type {
+  CallerContext,
+  IAppServerClient,
+  IWorkspaceManager,
+  SwarmSseEvent
+} from "../../src/shared/contracts.js";
+import { SwarmError } from "../../src/shared/errors.js";
+import { canonicalizePath, deriveOwnedWritableRoots, hasPathTraversal } from "../../src/shared/paths.js";
+import { SwarmStore } from "../../src/store/swarm-store.js";
+
+class MockAppServer implements IAppServerClient {
+  public readonly calls: Array<{ method: string; params: unknown }> = [];
+  public readonly threads: Array<{ id: string; cwd: string; source: string; turns?: unknown[] }> = [];
+  public failForkNoRolloutForThread = new Set<string>();
+  public failDeleteOnceForThread = new Set<string>();
+  public delayRpcMethod = new Map<string, () => Promise<void>>();
+  private templateSeq = 0;
+  private threadSeq = 0;
+  private turnSeq = 0;
+  private notifListeners = new Set<(n: any) => void>();
+
+  public async start(): Promise<void> {}
+  public async close(): Promise<void> {}
+  public isConnected(): boolean {
+    return true;
+  }
+
+  public emit(n: any): void {
+    for (const l of this.notifListeners) l(n);
+  }
+
+  public async request<TResponse = unknown>(method: string, params?: unknown): Promise<TResponse> {
+    this.calls.push({ method, params });
+    const delay = this.delayRpcMethod.get(method);
+    if (delay) await delay();
+    const p = (params ?? {}) as Record<string, unknown>;
+
+    if (method === "config/read") {
+      return { config: { mcp_servers: { swarm: {} }, plugins: {} } } as TResponse;
+    }
+    if (method === "model/list") {
+      return { data: [{ id: "gpt-5.4", isDefault: true }] } as TResponse;
+    }
+    if (method === "thread/list") {
+      return { data: this.threads } as TResponse;
+    }
+    if (method === "thread/read") {
+      const tid = String(p.threadId ?? "");
+      const found = this.threads.find((t) => t.id === tid);
+      return { thread: found ?? { id: tid, turns: [] } } as TResponse;
+    }
+    if (method === "thread/turns/list") {
+      const tid = String(p.threadId ?? "");
+      const found = this.threads.find((t) => t.id === tid);
+      return { data: [...(found?.turns ?? [])].reverse() } as TResponse;
+    }
+    if (method === "thread/start") {
+      this.templateSeq += 1;
+      return { thread: { id: `worker-template-${this.templateSeq}` } } as TResponse;
+    }
+    if (method === "thread/fork") {
+      const src = String(p.threadId ?? "");
+      if (this.failForkNoRolloutForThread.has(src)) {
+        this.failForkNoRolloutForThread.delete(src);
+        throw new SwarmError(
+          "APP_SERVER_RPC_ERROR",
+          `codex app-server RPC "thread/fork" failed (-32600): no rollout found for thread id ${src}`,
+          { method: "thread/fork", rpcCode: -32600, rpcMessage: `no rollout found for thread id ${src}` }
+        );
+      }
+      this.threadSeq += 1;
+      return {
+        thread: { id: `worker-thread-${this.threadSeq}`, attachedToThreadId: src }
+      } as TResponse;
+    }
+    if (method === "turn/start") {
+      this.turnSeq += 1;
+      return { turn: { id: `turn-${this.turnSeq}` } } as TResponse;
+    }
+    if (method === "turn/interrupt") {
+      const tid = String(p.threadId ?? "");
+      const turnId = String(p.turnId ?? "");
+      if (tid && turnId) {
+        queueMicrotask(() => {
+          this.emit({
+            method: "turn/completed",
+            params: { threadId: tid, turn: { id: turnId, status: "interrupted", error: null } }
+          });
+        });
+      }
+      return {} as TResponse;
+    }
+    if (method === "thread/delete") {
+      const tid = String(p.threadId ?? "");
+      if (this.failDeleteOnceForThread.has(tid)) {
+        this.failDeleteOnceForThread.delete(tid);
+        throw new SwarmError("APP_SERVER_RPC_ERROR", `transient delete error for ${tid}`);
+      }
+      return {} as TResponse;
+    }
+    return {} as TResponse;
+  }
+
+  public onNotification(h: (n: any) => void): () => void {
+    this.notifListeners.add(h);
+    return () => this.notifListeners.delete(h);
+  }
+  public onUnexpectedExit(): () => void {
+    return () => undefined;
+  }
+  public onBlockedInteractiveRequest(): () => void {
+    return () => undefined;
+  }
+}
+
+class StubWorkspaceManager implements IWorkspaceManager {
+  public dirtyFiles: string[] = [];
+  public auditOutOfBounds: string[] = [];
+  public async detectGitRepoRoot(cwd: string): Promise<string | null> {
+    return cwd;
+  }
+  public async listDirtyFiles(): Promise<string[]> {
+    return [...this.dirtyFiles];
+  }
+  public async prepareWorkspace(params: { baseCwd: string }): Promise<{ workspacePath: string; gitBranch: string | null }> {
+    return { workspacePath: params.baseCwd, gitBranch: null };
+  }
+  public async inspectAndArchiveBeforeKill() {
+    return { dirtyFiles: [], unmergedCount: 0, archiveRef: null, workspaceRemoved: false };
+  }
+  public async mergeWorkspace(): Promise<never> {
+    throw new Error("unused");
+  }
+  public async mergeWorkspacesBatch(): Promise<never> {
+    throw new Error("unused");
+  }
+  public async auditOwnedPathsDiff() {
+    return { outOfBoundsFiles: [...this.auditOutOfBounds] };
+  }
+  public async cleanupSwarmWorkspaces(): Promise<void> {}
+}
+
+describe("v0.5.2 transport, sandbox, roster, workspace-ops & protocol fixes", () => {
+  let tmpDir: string;
+  let repoDir: string;
+  let store: SwarmStore;
+  let appServer: MockAppServer;
+  let workspaces: StubWorkspaceManager;
+  let manager: LifecycleManager;
+  let coordCaller: Extract<CallerContext, { role: "coordinator" }>;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-v052-tw-"));
+    repoDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(path.join(repoDir, "src", "sub"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# demo\n", "utf8");
+    store = new SwarmStore(path.join(tmpDir, "state-v3.sqlite"));
+    appServer = new MockAppServer();
+    workspaces = new StubWorkspaceManager();
+    manager = new LifecycleManager({
+      store,
+      appServer,
+      auth: new AuthTokenService(),
+      router: new MentionRouter(store),
+      workspaces,
+      getDaemonBaseUrl: () => "http://127.0.0.1:0",
+      swarmHome: tmpDir,
+      batchTurnStaggerMs: 0
+    });
+    coordCaller = {
+      role: "coordinator",
+      bridgeSessionId: "bridge-1",
+      codexThreadId: "coord-A",
+      cwd: repoDir
+    };
+  });
+
+  afterEach(async () => {
+    await manager.shutdown();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("falls back to workspacePath in applyOwnedPathsSandbox for root files & leading wildcards while rejecting path traversal", async () => {
+    expect(hasPathTraversal("../outside.txt")).toBe(true);
+    expect(hasPathTraversal("src/../outside.txt")).toBe(true);
+    expect(hasPathTraversal("src/sub/file.ts")).toBe(false);
+    expect(deriveOwnedWritableRoots(repoDir, ["README.md"])).toBeNull();
+    expect(deriveOwnedWritableRoots(repoDir, ["*.md"])).toBeNull();
+    expect(deriveOwnedWritableRoots(repoDir, ["../outside.txt"])).toBeNull();
+
+    const added = await manager.handleSwarmTool(coordCaller, {
+      action: "add",
+      members: [
+        { name: "docs", owned_paths: ["README.md"], brief: "Update README" },
+        { name: "scoped", owned_paths: ["src/sub/**"], brief: "Update subdir" }
+      ]
+    });
+    expect(added).toMatchObject({ status: "added" });
+    if (!("added" in added)) throw new Error("expected added");
+
+    await manager.handleSwarmTool(coordCaller, { action: "kill", name: "docs", force: true });
+    await manager.handleSwarmTool(coordCaller, { action: "kill", name: "scoped", force: true });
+
+    const globAdded = await manager.handleSwarmTool(coordCaller, {
+      action: "add",
+      name: "globber",
+      owned_paths: ["*.json"],
+      brief: "Update root configs"
+    });
+    expect(globAdded).toMatchObject({ status: "added" });
+    if (!("added" in globAdded)) throw new Error("expected added");
+
+    const settingsCalls = appServer.calls.filter((c) => c.method === "thread/settings/update");
+    const byThread = new Map(
+      settingsCalls.map((c) => {
+        const p = c.params as { threadId: string; sandboxPolicy: { writableRoots?: string[]; networkAccess?: boolean } };
+        return [p.threadId, p.sandboxPolicy];
+      })
+    );
+    const docsMember = added.added.find((m) => m.name === "docs")!;
+    const globberMember = globAdded.added[0]!;
+    const scopedMember = added.added.find((m) => m.name === "scoped")!;
+
+    expect(byThread.get(docsMember.thread_id)).toMatchObject({
+      writableRoots: [canonicalizePath(repoDir)],
+      networkAccess: true
+    });
+    expect(byThread.get(globberMember.thread_id)).toMatchObject({
+      writableRoots: [canonicalizePath(repoDir)],
+      networkAccess: true
+    });
+    expect(byThread.get(scopedMember.thread_id)).toMatchObject({
+      writableRoots: [path.resolve(canonicalizePath(repoDir), "src", "sub")],
+      networkAccess: true
+    });
+
+    await manager.handleSwarmTool(coordCaller, { action: "kill", name: "globber", force: true });
+
+    await expect(
+      manager.handleSwarmTool(coordCaller, {
+        action: "add",
+        name: "escaper",
+        owned_paths: ["../secret.txt"],
+        brief: "Should fail"
+      })
+    ).rejects.toMatchObject({ code: "INVALID_NAME" });
+  });
+
+  it("passes model/modelProvider to createWorkerTemplate and self-heals once when template rollout is missing", async () => {
+    const first = await manager.handleSwarmTool(coordCaller, {
+      action: "add",
+      name: "alpha",
+      model: "gpt-5.4",
+      model_provider: "custom-prov",
+      brief: "Alpha work"
+    });
+    expect(first).toMatchObject({ status: "added" });
+
+    const templateStarts = appServer.calls.filter((c) => c.method === "thread/start");
+    expect(templateStarts).toHaveLength(1);
+    expect(templateStarts[0]!.params).toMatchObject({
+      model: "gpt-5.4",
+      modelProvider: "custom-prov"
+    });
+
+    // Simulate the persisted template rollout disappearing before next worker spawn
+    appServer.failForkNoRolloutForThread.add("worker-template-1");
+    const second = await manager.handleSwarmTool(coordCaller, {
+      action: "add",
+      name: "beta",
+      model: "gpt-5.4",
+      model_provider: "custom-prov",
+      brief: "Beta work"
+    });
+    expect(second).toMatchObject({ status: "added" });
+    expect(appServer.calls.filter((c) => c.method === "thread/start")).toHaveLength(2);
+
+    // Persisted SQLite workerTemplateThreadId is updated to the recreated live template ID
+    if (!("swarm_id" in first)) throw new Error("expected swarm_id");
+    expect(store.getSwarm(first.swarm_id)!.workerTemplateThreadId).toBe("worker-template-2");
+
+    // Cleaning the swarm deletes the persisted replacement template even after a transient delete failure retry
+    appServer.failDeleteOnceForThread.add("worker-template-2");
+    await expect(manager.cleanSwarm(first.swarm_id, true)).rejects.toThrow(/transient delete error/);
+    expect(store.getSwarm(first.swarm_id)!.workerTemplateThreadId).toBe("worker-template-2");
+
+    await manager.cleanSwarm(first.swarm_id, true);
+    const deletedIds = appServer.calls
+      .filter((c) => c.method === "thread/delete")
+      .map((c) => (c.params as { threadId: string }).threadId);
+    expect(deletedIds).toContain("worker-template-2");
+    expect(store.getSwarm(first.swarm_id)).toBeNull();
+  });
+
+  it("keeps static developer instructions byte-identical and generalizes verifier addendum without FPS jargon", () => {
+    const devA = buildWorkerDeveloperInstructions();
+    const devB = buildWorkerDeveloperInstructions();
+    expect(devA).toBe(devB);
+    expect(devA).toContain("reply directly to @<reviewer> citing #seq");
+    expect(devA).toContain("close resolved blockers with a done post citing #seq");
+    expect(devA).not.toContain("verifier");
+
+    const verifierHeader = buildWorkerAssignmentHeader({
+      briefSeq: 5,
+      logicalName: "verifier",
+      instanceId: "verifier#1",
+      parentName: "coordinator",
+      workspaceMode: "inherit",
+      workspacePath: repoDir,
+      sandboxMode: "read-only",
+      ownedPaths: [],
+      channels: ["main"]
+    });
+    expect(verifierHeader).toContain("Adversarial Verifier Protocol");
+    expect(verifierHeader).toContain("Mandatory Top-3 Defect Gate");
+    expect(verifierHeader).toContain("For web/UI/interactive visual deliverables:");
+    expect(verifierHeader).toContain("<= 4 total JPEG images");
+    expect(verifierHeader).toContain("640x360");
+    expect(verifierHeader).toContain("1440x900");
+    expect(verifierHeader).toContain("1280x720");
+    for (const fpsJargon of ["reticle", "hand/weapon seams", "slope collisions", "pre-lock"]) {
+      expect(verifierHeader).not.toContain(fpsJargon);
+    }
+  });
+
+  it("separates per-worker recordFileChange from shared-tree recordDiff, exposes getLatestDiffsForSwarm, and caps OOB alerts at 10 paths", async () => {
+    const { swarm } = store.createSwarm({
+      swarmId: "ops-1",
+      cwd: repoDir,
+      repoRoot: repoDir,
+      coordinatorModel: "gpt-5.4"
+    });
+    const wA = store.addMember({
+      swarmId: "ops-1",
+      logicalName: "alpha",
+      parentInstanceId: "coordinator#1",
+      threadId: "thr-a",
+      model: "gpt-5.4",
+      sandboxMode: "workspace-write",
+      workspaceMode: "inherit",
+      workspacePath: repoDir,
+      ownedPaths: ["src/a/**"]
+    });
+    store.addMember({
+      swarmId: "ops-1",
+      logicalName: "beta",
+      parentInstanceId: "coordinator#1",
+      threadId: "thr-b",
+      model: "gpt-5.4",
+      sandboxMode: "workspace-write",
+      workspaceMode: "inherit",
+      workspacePath: repoDir,
+      ownedPaths: ["src/b/**"]
+    });
+
+    const systemAlerts: string[] = [];
+    const ops = new WorkspaceOps(store, workspaces, async (_sid, text) => {
+      systemAlerts.push(text);
+    });
+
+    workspaces.dirtyFiles = ["baseline-dirty.txt"];
+    await ops.refreshBaseline(swarm);
+
+    // 1. Shared-tree recordDiff containing baseline + sibling owned path must NOT false-positive
+    const sharedDiff = [
+      "diff --git a/src/a/ok.ts b/src/a/ok.ts",
+      "+++ b/src/a/ok.ts",
+      "diff --git a/src/b/sibling.ts b/src/b/sibling.ts",
+      "+++ b/src/b/sibling.ts",
+      "diff --git a/baseline-dirty.txt b/baseline-dirty.txt",
+      "+++ b/baseline-dirty.txt"
+    ].join("\n");
+    ops.recordDiff("ops-1", wA.instanceId, sharedDiff);
+    expect(ops.getLatestDiff("ops-1", wA.instanceId)).toBe(sharedDiff);
+    expect(ops.getLatestDiffsForSwarm("ops-1")).toEqual({ [wA.instanceId]: sharedDiff });
+
+    await ops.auditTurn(wA);
+    expect(systemAlerts).toHaveLength(0);
+
+    // 2. Direct per-worker recordFileChange into sibling's owned path MUST alert (never subtracted)
+    ops.recordFileChange("ops-1", wA.instanceId, ["src/b/sibling.ts"]);
+    await ops.auditTurn(wA);
+    expect(systemAlerts).toHaveLength(1);
+    expect(systemAlerts[0]).toContain("src/b/sibling.ts");
+
+    // 3. More than 10 out-of-bounds files are capped to first 10 + (+N more)
+    const manyPaths = Array.from({ length: 14 }, (_, i) => `extra/f-${String(i + 1).padStart(2, "0")}.ts`);
+    ops.recordFileChange("ops-1", wA.instanceId, manyPaths);
+    await ops.auditTurn(wA);
+    expect(systemAlerts).toHaveLength(2);
+    expect(systemAlerts[1]).toContain("extra/f-01.ts");
+    expect(systemAlerts[1]).toContain("extra/f-10.ts");
+    expect(systemAlerts[1]).not.toContain("extra/f-11.ts");
+    expect(systemAlerts[1]).toContain("(+4 more)");
+
+    ops.clearSwarm("ops-1", [wA]);
+    expect(ops.getLatestDiff("ops-1", wA.instanceId)).toBeNull();
+    expect(ops.getLatestDiffsForSwarm("ops-1")).toEqual({});
+  });
+
+  it("prevents cross-thread swarm hijacking on the same cwd and excludes other active coordinator threads", async () => {
+    const first = await manager.handleSwarmTool(coordCaller, {
+      action: "title",
+      title: "Session A Swarm"
+    });
+    if (!("swarm_id" in first)) throw new Error("expected titled");
+
+    const coordB: CallerContext = {
+      role: "coordinator",
+      bridgeSessionId: "bridge-2",
+      codexThreadId: "coord-B",
+      cwd: repoDir
+    };
+    const second = await manager.handleSwarmTool(coordB, {
+      action: "title",
+      title: "Session B Swarm"
+    });
+    if (!("swarm_id" in second)) throw new Error("expected titled");
+
+    expect(second.swarm_id).not.toBe(first.swarm_id);
+    expect(store.getSwarm(first.swarm_id)!.title).toBe("Session A Swarm");
+    expect(store.getSwarm(second.swarm_id)!.title).toBe("Session B Swarm");
+
+    // A third session without CODEX_THREAD_ID resolving via thread/list skips active coord-A & coord-B
+    appServer.threads.push(
+      { id: "coord-A", cwd: canonicalizePath(repoDir), source: "cli" },
+      { id: "coord-B", cwd: canonicalizePath(repoDir), source: "cli" },
+      {
+        id: "coord-C",
+        cwd: canonicalizePath(repoDir),
+        source: "cli",
+        turns: [{ id: "t1", status: "completed", items: [{ type: "userMessage", content: [{ type: "text", text: "Spec C" }] }] }]
+      }
+    );
+    const swarmC = store.createSwarm({
+      swarmId: "swarm-c",
+      cwd: canonicalizePath(repoDir),
+      repoRoot: canonicalizePath(repoDir),
+      coordinatorModel: "gpt-5.4",
+      coordinatorThreadId: null,
+      bridgeSessionId: "bridge-3"
+    });
+    const addedC = await manager.handleSwarmTool(
+      { role: "coordinator", bridgeSessionId: "bridge-3", codexThreadId: null, cwd: repoDir, swarmId: swarmC.swarm.swarmId },
+      { action: "add", name: "worker-c", fork: "coordinator", brief: "Work C" }
+    );
+    expect(addedC).toMatchObject({ status: "added" });
+    expect(store.getSwarm(swarmC.swarm.swarmId)!.coordinatorThreadId).toBe("coord-C");
+  });
+
+  it("emits both message_posted and channels_updated SSE events on channel lifecycle mutations", async () => {
+    const events: SwarmSseEvent[] = [];
+    const unsub = manager.onSseEvent((ev) => events.push(ev));
+    try {
+      await manager.handleSwarmTool(coordCaller, { action: "title", title: "Channel SSE Test" });
+      await manager.handleSwarmTool(coordCaller, { action: "add", name: "dev", brief: "Dev work" });
+      events.length = 0;
+
+      await manager.handleSwarmTool(coordCaller, {
+        action: "channel",
+        op: "create",
+        channel: "backend",
+        topic: "API"
+      });
+      expect(events.map((e) => e.type)).toEqual(["message_posted", "channels_updated"]);
+      const chEv = events[1] as Extract<SwarmSseEvent, { type: "channels_updated" }>;
+      expect(chEv.channels.some((c) => c.name === "backend")).toBe(true);
+
+      // Idempotent create does not emit duplicate SSE
+      events.length = 0;
+      await manager.handleSwarmTool(coordCaller, { action: "channel", op: "create", channel: "backend" });
+      expect(events).toHaveLength(0);
+
+      // Subscribe emits member_updated + message_posted + channels_updated
+      await manager.handleSwarmTool(coordCaller, {
+        action: "channel",
+        op: "subscribe",
+        channel: "backend",
+        name: "dev"
+      });
+      expect(events.map((e) => e.type)).toEqual(["member_updated", "message_posted", "channels_updated"]);
+
+      // Archive emits message_posted + channels_updated
+      events.length = 0;
+      await manager.handleSwarmTool(coordCaller, { action: "channel", op: "archive", channel: "backend" });
+      expect(events.map((e) => e.type)).toEqual(["message_posted", "channels_updated"]);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("serializes concurrent add and kill via withRosterLock and populates diagnostic member status fields", async () => {
+    const first = await manager.handleSwarmTool(coordCaller, { action: "add", name: "w1", brief: "Initial" });
+    if (!("added" in first)) throw new Error("expected added");
+
+    const status = await manager.handleSwarmTool(coordCaller, { action: "status" });
+    if (!("members" in status)) throw new Error("expected status");
+    const w1View = status.members.find((m) => m.name === "w1")!;
+    expect(w1View).toMatchObject({
+      last_error_message: null,
+      last_delivered_seq: expect.any(Number),
+      git_branch: null,
+      skills: [],
+      thread_id: first.added[0]!.thread_id
+    });
+    expect(typeof w1View.active_turn_started_at_ms).toBe("number");
+
+    // Slow down turn/interrupt during kill so concurrent add(w1) waits for kill to finish instead of throwing NAME_ALREADY_ACTIVE
+    appServer.delayRpcMethod.set("turn/interrupt", () => new Promise((r) => setTimeout(r, 40)));
+    const [killRes, addRes] = await Promise.all([
+      manager.handleSwarmTool(coordCaller, { action: "kill", name: "w1", force: true }),
+      new Promise((r) => setTimeout(r, 5)).then(() =>
+        manager.handleSwarmTool(coordCaller, { action: "add", name: "w1", brief: "Replacement" })
+      )
+    ]);
+    expect(killRes).toMatchObject({ status: "killed" });
+    expect(addRes).toMatchObject({ status: "added" });
+    if (!("added" in (addRes as any))) throw new Error("expected added");
+    expect((addRes as any).added[0].generation).toBe(2);
+  });
+
+  it("reminds worker to inspect existing edits on quota model switch and stops lingering members on completeSwarm", async () => {
+    const added = await manager.handleSwarmTool(coordCaller, { action: "add", name: "builder", brief: "Build" });
+    if (!("added" in added)) throw new Error("expected added");
+    const swarmId = added.swarm_id;
+    const workerId = added.added[0]!.instance_id;
+
+    store.updateMemberRuntime(swarmId, workerId, {
+      runState: "stopped",
+      activeTurnId: null,
+      lastErrorCode: "usageLimitExceeded",
+      lastErrorMessage: "Quota"
+    });
+    await manager.handleSwarmTool(coordCaller, { action: "model", name: "builder", model: "gpt-5.4-mini" });
+    const resumeTurn = appServer.calls.filter((c) => c.method === "turn/start").at(-1)!;
+    const promptText = (resumeTurn.params as { input: Array<{ text: string }> }).input[0]!.text;
+    expect(promptText).toContain("First inspect existing workspace edits and git status");
+
+    // completeSwarm via RosterManager stops coordinator and lingering working worker
+    await (manager as unknown as { roster: { completeSwarm: (id: string) => Promise<void> } }).roster.completeSwarm(swarmId);
+    expect(store.getSwarm(swarmId)!.status).toBe("COMPLETED");
+    expect(store.getMemberByInstanceId(swarmId, "coordinator#1")!.runState).toBe("stopped");
+    expect(store.getMemberByInstanceId(swarmId, workerId)!.runState).toBe("stopped");
+  });
+
+  it("closes leaked transport when AppServerClient.initialize fails", async () => {
+    let closed = false;
+    const fakeTransport: TransportAdapter = {
+      async start() {},
+      send() {
+        throw new Error("simulated init write failure");
+      },
+      isOpen: () => !closed,
+      getStderrTail: () => "",
+      async close() {
+        closed = true;
+      }
+    };
+
+    const client = new AppServerClient({ autoReconnect: false, maxReconnectAttempts: 0 });
+    (client as unknown as { createTransport: () => TransportAdapter }).createTransport = () => fakeTransport;
+
+    await expect(client.start()).rejects.toThrow(/simulated init write failure/);
+    expect(closed).toBe(true);
+    expect(client.isConnected()).toBe(false);
+  });
+
+  it("settles acceptance_cmd timeout cleanly and rolls back target repo", async () => {
+    const gitRepo = path.join(tmpDir, "git-repo");
+    fs.mkdirSync(gitRepo, { recursive: true });
+    execFileSync("git", ["init"], { cwd: gitRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "tester"], { cwd: gitRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "tester@example.com"], { cwd: gitRepo, stdio: "ignore" });
+    fs.writeFileSync(path.join(gitRepo, "a.txt"), "base\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: gitRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: gitRepo, stdio: "ignore" });
+
+    const wm = new WorkspaceManager({ store, swarmHome: tmpDir, acceptanceTimeoutMs: 250 });
+    const prep = await wm.prepareWorkspace({
+      swarmId: "s-timeout",
+      baseCwd: gitRepo,
+      repoRoot: gitRepo,
+      logicalName: "w1",
+      generation: 1,
+      mode: "share",
+      ownedPaths: []
+    });
+    fs.writeFileSync(path.join(prep.workspacePath, "a.txt"), "worker-change\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: prep.workspacePath, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "worker edit"], { cwd: prep.workspacePath, stdio: "ignore" });
+
+    const sleepCmd = process.platform === "win32" ? "Start-Sleep -Seconds 15" : "sleep 15";
+    await expect(
+      wm.mergeWorkspace({
+        swarmId: "s-timeout",
+        repoRoot: gitRepo,
+        targetCwd: gitRepo,
+        sourceWorkspacePath: prep.workspacePath,
+        sourceBranch: prep.gitBranch!,
+        instanceId: "w1#1",
+        logicalName: "w1",
+        strategy: "merge-no-ff",
+        acceptanceCmd: sleepCmd
+      })
+    ).rejects.toMatchObject({ code: "ACCEPTANCE_CMD_FAILED", details: { timedOut: true } });
+
+    expect(fs.readFileSync(path.join(gitRepo, "a.txt"), "utf8").trim()).toBe("base");
+    await wm.cleanupSwarmWorkspaces("s-timeout", gitRepo);
+  });
+
+  it("preserves concurrent direct @mentions posted between batch brief insertion and turn/start", async () => {
+    const first = await manager.handleSwarmTool(coordCaller, { action: "title", title: "Batch Cursor" });
+    if (!("swarm_id" in first)) throw new Error("expected swarm_id");
+
+    // Inject a direct @w1 message right as w1's brief SSE fires (before postBatchHead is snapshotted)
+    let injectedSeq = 0;
+    const unsub = manager.onSseEvent((ev) => {
+      if (ev.type === "message_posted" && ev.message.kind === "brief" && ev.message.text.includes("@w1") && !injectedSeq) {
+        const w1 = store.getActiveMemberByName(first.swarm_id, "w1")!;
+        const msg = store.appendMessage({
+          swarmId: first.swarm_id,
+          senderInstanceId: "coordinator#1",
+          senderName: "coordinator",
+          kind: "question",
+          text: "@w1 urgent addendum",
+          mentions: [{ targetInstanceId: w1.instanceId, mentionToken: "@w1" }]
+        });
+        injectedSeq = msg.seq;
+      }
+    });
+    try {
+      const added = await manager.handleSwarmTool(coordCaller, {
+        action: "add",
+        members: [
+          { name: "w1", brief: "Work 1" },
+          { name: "w2", brief: "Work 2" }
+        ]
+      });
+      expect(added).toMatchObject({ status: "added" });
+      expect(injectedSeq).toBeGreaterThan(0);
+      const w1 = store.getActiveMemberByName(first.swarm_id, "w1")!;
+      expect(w1.lastDeliveredSeq).toBe(injectedSeq - 1);
+      const pending = store.getPendingWakeMessages({
+        swarmId: first.swarm_id,
+        instanceId: w1.instanceId,
+        role: "worker",
+        since: w1.lastDeliveredSeq,
+        mentionsOnly: true
+      });
+      expect(pending.some((m) => m.seq === injectedSeq)).toBe(true);
+    } finally {
+      unsub();
+    }
+  });
+});

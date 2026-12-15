@@ -1,0 +1,53 @@
+{
+  "name": "codex-swarm",
+  "version": "0.6.0",
+  "description": "Lightweight zero-daemon swarm orchestrator for OpenAI Codex: one-command setup, +25% blind-eval quality, -43% uncached tokens & Web UI",
+  "homepage": "https://github.com/Anthemy/codex-swarm#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Anthemy/codex-swarm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Anthemy/codex-swarm/issues"
+  },
+  "keywords": [
+    "openai-codex",
+    "codex",
+    "mcp",
+    "multi-agent",
+    "swarm",
+    "orchestrator",
+    "sqlite",
+    "typescript"
+  ],
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "codex-swarm": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "skills"
+  ],
+  "scripts": {
+    "sync:protocol": "node scripts/check-protocol-drift.mjs",
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/copy-assets.mjs --clean && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
+    "test:unit": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run tests/unit",
+    "test:contract": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run tests/contract",
+    "test:e2e": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run tests/e2e",
+    "test": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run",
+    "test:ci": "pnpm run typecheck && pnpm run build && pnpm run test:unit && pnpm run test:contract"
+  },
+  "dependencies": {
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

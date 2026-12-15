@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in codex-swarm
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please include diagnostic output without sharing personal credentials or private tokens.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, MCP calls, or $swarm prompt used.
+      placeholder: |
+        1. Run `codex-swarm ...`
+        2. Invoke `$swarm ...`
+        3. Observe error...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: node_version
+    attributes:
+      label: Node.js version
+      placeholder: "v22.23.2"
+    validations:
+      required: true
+  - type: input
+    id: codex_version
+    attributes:
+      label: Codex CLI / Desktop version
+      placeholder: "codex-cli 0.171.0"
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `codex-swarm doctor` and relevant logs
+      description: Redact any local user paths if needed.
+      render: text

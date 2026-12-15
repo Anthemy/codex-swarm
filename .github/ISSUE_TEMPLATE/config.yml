@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Architecture Reference
+    url: ../docs/architecture.md
+    about: Read module boundaries, SQLite WAL schema, and protocol details.
+  - name: Security Policy
+    url: ../SECURITY.md
+    about: Do not open public issues for security vulnerabilities; report privately via Security Advisories.

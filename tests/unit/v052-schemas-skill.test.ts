@@ -1,0 +1,146 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+  MCP_TOOL_DEFINITIONS,
+  WORKER_MCP_TOOL_DEFINITIONS,
+  parseSwarmToolInput,
+  parseSwarmWaitInput
+} from "../../src/mcp/tool-schemas.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+
+type JsonSchemaObject = {
+  description?: string;
+  properties?: Record<string, JsonSchemaObject>;
+  items?: JsonSchemaObject;
+};
+
+describe("v0.5.2 tool schemas, worker tool surface, and skill/doc parity", () => {
+  it("rejects yield_time_ms inside swarm_wait strict args and clarifies outer wrapper usage in description", () => {
+    expect(() =>
+      parseSwarmWaitInput({ since: 5, wait_until: "all_idle", yield_time_ms: 60000 })
+    ).toThrow();
+
+    expect(parseSwarmWaitInput({ since: 5, wait_until: "all_idle" })).toEqual({
+      since: 5,
+      mentions_only: true,
+      wait_until: "all_idle"
+    });
+
+    const waitTool = MCP_TOOL_DEFINITIONS.find((t) => t.name === "swarm_wait")!;
+    expect(waitTool.description).toMatch(/outer.*wrapper/i);
+    expect(waitTool.description).toMatch(/NEVER pass yield_time_ms inside swarm_wait/i);
+  });
+
+  it("documents every field in swarmAddMemberSchema and swarmPlanSchema", () => {
+    const swarmTool = MCP_TOOL_DEFINITIONS.find((t) => t.name === "swarm")!;
+    const props = swarmTool.inputSchema.properties as Record<string, JsonSchemaObject>;
+
+    const memberProps = props.members?.items?.properties ?? {};
+    const expectedMemberFields = [
+      "name",
+      "brief",
+      "fork",
+      "workspace",
+      "sandbox",
+      "owned_paths",
+      "channels",
+      "skills",
+      "mcp_allowlist",
+      "model",
+      "model_provider",
+      "effort"
+    ];
+    for (const field of expectedMemberFields) {
+      expect(memberProps[field]?.description?.trim().length ?? 0).toBeGreaterThan(10);
+    }
+
+    expect(memberProps.mcp_allowlist?.description).toMatch(/Omit to inherit/i);
+    expect(memberProps.mcp_allowlist?.description).toMatch(/multi-agent/i);
+    expect(props.mcp_allowlist?.description).toBe(memberProps.mcp_allowlist?.description);
+
+    const planProp = props.plan!;
+    expect(planProp.description).toMatch(/mid-swarm/i);
+    expect(planProp.description).toMatch(/worker logical names/i);
+
+    const planProps = planProp.properties ?? {};
+    expect(planProps.goal?.properties?.title?.description?.trim().length ?? 0).toBeGreaterThan(5);
+    expect(planProps.tasks?.description).toMatch(/worker logical names/i);
+    expect(planProps.threads?.items?.properties?.tasks?.description).toMatch(/worker logical names/i);
+
+    // Ensure valid plan & batch member parsing remains intact
+    const parsed = parseSwarmToolInput({
+      action: "title",
+      title: "Build pipeline",
+      plan: {
+        goal: { title: "Ship parser and API" },
+        tasks: { parser: "Build parser", verifier: "Run adversarial checks" },
+        threads: [{ id: "core", title: "Core", tasks: ["parser", "verifier"] }]
+      }
+    });
+    expect(parsed.plan?.tasks).toEqual({
+      parser: "Build parser",
+      verifier: "Run adversarial checks"
+    });
+  });
+
+  it("documents read_board 16 KB pagination and contiguous cursor semantics", () => {
+    const readTool = MCP_TOOL_DEFINITIONS.find((t) => t.name === "read_board")!;
+    const props = readTool.inputSchema.properties as Record<string, JsonSchemaObject>;
+    expect(readTool.description).toMatch(/16 KB/);
+    expect(readTool.description).toMatch(/contiguous, unfiltered reads/i);
+    expect(props.since?.description).toMatch(/Exclusive/i);
+  });
+
+  it("exposes a worker-accurate static swarm tool description in WORKER_MCP_TOOL_DEFINITIONS", () => {
+    expect(WORKER_MCP_TOOL_DEFINITIONS.map((t) => t.name)).toEqual([
+      "swarm",
+      "post_message",
+      "read_board"
+    ]);
+    const coordSwarm = MCP_TOOL_DEFINITIONS.find((t) => t.name === "swarm")!;
+    const workerSwarm = WORKER_MCP_TOOL_DEFINITIONS.find((t) => t.name === "swarm")!;
+
+    expect(workerSwarm.description).not.toBe(coordSwarm.description);
+    expect(workerSwarm.description).toMatch(/'title' is coordinator-only/i);
+    expect(workerSwarm.description).toMatch(/helpers/i);
+    expect(workerSwarm.description).not.toMatch(/Actions:[^.]*\btitle\b/);
+  });
+
+  it("keeps SKILL.md, openai.yaml, and README.md aligned with runtime behavior", () => {
+    const skillMd = fs.readFileSync(path.join(REPO_ROOT, "skills/swarm/SKILL.md"), "utf8");
+    const openaiYaml = fs.readFileSync(
+      path.join(REPO_ROOT, "skills/swarm/agents/openai.yaml"),
+      "utf8"
+    );
+    const readmeMd = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+
+    // SKILL.md general-purpose & protocol parity
+    expect(skillMd).not.toContain("weapons-ui");
+    expect(skillMd).not.toContain("bumpMap");
+    expect(skillMd).not.toContain("hand/weapon seams");
+    expect(skillMd).toContain("For web/UI/interactive visual deliverables");
+    expect(skillMd).toContain("<= 4");
+    expect(skillMd).toContain("<= 2");
+    expect(skillMd).toContain("Mandatory Top-3 Defect Gate");
+    expect(skillMd).toMatch(/plan\.tasks.*MUST match worker logical names/i);
+    expect(skillMd).toMatch(/swarm\{action:"status"\}/);
+    expect(skillMd).toMatch(/Materialize large pasted specs/i);
+    expect(skillMd).toMatch(/kill.*compacted worker first/i);
+    expect(skillMd).toMatch(/never inside `swarm_wait` arguments/i);
+
+    // openai.yaml parity
+    expect(openaiYaml).not.toMatch(/\(v0\.\d+\.\d+\)/);
+    expect(openaiYaml).toContain("allow_implicit_invocation: false");
+
+    // README.md parity
+    expect(readmeMd).not.toContain("## Architecture (`v0.4.0`)");
+    expect(readmeMd).not.toContain("item/fileChange/requestApproval");
+    expect(readmeMd).not.toContain("preventive `fileChange` approval checks");
+    expect(readmeMd).not.toContain("spawn board, timer, stats, and verifier in one batch");
+    expect(readmeMd).toMatch(/read-only offline Web board/i);
+  });
+});

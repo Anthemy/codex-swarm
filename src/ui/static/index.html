@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Codex Swarm Board</title>
+    <link rel="icon" href="/static/bee.png" />
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script type="module" src="/static/app.js"></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="wrap">
+        <div class="headline">
+          <div class="switcher" title="Switch Swarm" data-i18n-title="head.switchSwarm">
+            <h1 id="swarm-title">Codex Swarm</h1>
+            <svg aria-hidden="true"><use href="/static/icons.svg#chevron-down"/></svg>
+            <select id="swarm-select" aria-label="Switch Swarm" data-i18n-aria="head.switchSwarm" disabled></select>
+          </div>
+          <span id="swarm-status" class="swarm-badge" hidden></span>
+          <span id="connection" class="status" data-state="connecting" role="status" data-i18n="conn.connecting">Connecting</span>
+          <button id="lang-btn" class="lang-toggle" type="button" data-i18n="lang.toggle" data-i18n-title="lang.switchTitle" data-i18n-aria="lang.switchTitle">中文</button>
+          <button id="refresh-btn" class="icon-button" title="Refresh board" aria-label="Refresh board" data-i18n-title="head.refresh" data-i18n-aria="head.refresh">
+            <svg aria-hidden="true"><use href="/static/icons.svg#refresh-cw"/></svg>
+          </button>
+        </div>
+        <nav role="tablist" aria-label="Swarm views" data-i18n-aria="nav.aria">
+          <button role="tab" id="tab-overview" aria-controls="overview" aria-selected="true"><span class="tab-label" data-i18n="nav.overview">Overview</span></button>
+          <button role="tab" id="tab-board" aria-controls="board" aria-selected="false" tabindex="-1"><span class="tab-label" data-i18n="nav.board">Board</span> <span id="message-count">0</span></button>
+          <button role="tab" id="tab-members" aria-controls="members" aria-selected="false" tabindex="-1"><span class="tab-label" data-i18n="nav.members">Members</span> <span id="member-count">0</span></button>
+          <button role="tab" id="tab-graph" aria-controls="graph" aria-selected="false" tabindex="-1"><span class="tab-label" data-i18n="nav.graph">Graph</span></button>
+        </nav>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <p id="notice" role="status" data-i18n="notice.loading">Loading board…</p>
+      <section id="overview" role="tabpanel" aria-labelledby="tab-overview">
+        <div id="plan"></div>
+        <div id="activity"></div>
+        <div id="team"></div>
+      </section>
+
+      <section id="board" role="tabpanel" aria-labelledby="tab-board" hidden>
+        <div class="board-tools">
+          <div class="toolbar">
+            <label class="search">
+              <svg aria-hidden="true"><use href="/static/icons.svg#search"/></svg>
+              <input id="search-filter" type="search" placeholder="Search messages, @member, or #seq" aria-label="Search board" data-i18n-placeholder="board.searchPlaceholder" data-i18n-aria="board.searchAria" />
+            </label>
+            <button id="filter-btn" class="icon-button" title="Filter messages" aria-label="Filter messages" data-i18n-title="board.filterTitle" data-i18n-aria="board.filterTitle" aria-expanded="false" aria-controls="filters">
+              <svg aria-hidden="true"><use href="/static/icons.svg#list-filter"/></svg>
+            </button>
+          </div>
+          <div id="filters" hidden>
+            <select id="channel-filter" aria-label="Channel" data-i18n-aria="board.channelAria"></select>
+            <select id="kind-filter" aria-label="Message kind" data-i18n-aria="board.kindAria"></select>
+            <button id="clear-filter" data-i18n="board.resetFilters">Reset</button>
+          </div>
+          <div id="feed-note"></div>
+        </div>
+        <div id="older-bar" hidden>
+          <button id="load-older" type="button" data-i18n="board.loadOlder">Load older messages</button>
+          <span id="older-status" role="status"></span>
+        </div>
+        <div id="message-feed" role="log" aria-label="Discussion messages" data-i18n-aria="board.feedAria"></div>
+        <form id="composer-form">
+          <div id="mention-chips" hidden></div>
+          <textarea id="composer-text" rows="1" placeholder="Send a message…" aria-label="Message content" data-i18n-placeholder="composer.placeholder" data-i18n-aria="composer.aria" required></textarea>
+          <div class="toolbar">
+            <button class="icon-button" type="button" id="mention-btn" title="Mention member" aria-label="Mention member" data-i18n-title="composer.mentionTitle" data-i18n-aria="composer.mentionTitle" aria-controls="mention-chips" aria-expanded="false">
+              <svg aria-hidden="true"><use href="/static/icons.svg#at-sign"/></svg>
+            </button>
+            <select id="composer-channel" aria-label="Target channel" data-i18n-aria="composer.channelAria"></select>
+            <select id="composer-delivery" aria-label="Delivery mode" data-i18n-aria="composer.deliveryAria">
+              <option value="queue" data-i18n="composer.delivery.queue">Queue</option>
+              <option value="steer" data-i18n="composer.delivery.steer">Steer</option>
+              <option value="interrupt" data-i18n="composer.delivery.interrupt">Interrupt & redirect</option>
+            </select>
+            <button id="composer-submit" class="icon-button" type="submit" title="Send message" aria-label="Send message" data-i18n-title="composer.sendTitle" data-i18n-aria="composer.sendTitle" disabled>
+              <svg aria-hidden="true"><use href="/static/icons.svg#arrow-up"/></svg>
+            </button>
+          </div>
+          <p id="composer-feedback" role="status"></p>
+        </form>
+      </section>
+
+      <section id="members" role="tabpanel" aria-labelledby="tab-members" hidden>
+        <label class="search">
+          <svg aria-hidden="true"><use href="/static/icons.svg#search"/></svg>
+          <input id="member-search" type="search" placeholder="Search members" aria-label="Search members" data-i18n-placeholder="members.searchPlaceholder" data-i18n-aria="members.searchAria" />
+        </label>
+        <div id="member-list"></div>
+        <details id="departed" hidden>
+          <summary><span class="summary-label" data-i18n="members.departed">Exited</span> <span id="departed-count"></span><svg aria-hidden="true"><use href="/static/icons.svg#chevron-down"/></svg></summary>
+          <div id="departed-list"></div>
+        </details>
+      </section>
+
+      <section id="graph" role="tabpanel" aria-labelledby="tab-graph" hidden>
+        <div class="toolbar playback">
+          <button class="icon-button" id="first" title="Jump to start" aria-label="Jump to start" data-i18n-title="graph.first" data-i18n-aria="graph.first"><svg aria-hidden="true"><use href="/static/icons.svg#skip-back"/></svg></button>
+          <button class="icon-button" id="prev" title="Previous" aria-label="Previous" data-i18n-title="graph.prev" data-i18n-aria="graph.prev"><svg aria-hidden="true"><use href="/static/icons.svg#chevron-left"/></svg></button>
+          <button class="icon-button" id="play" title="Play" aria-label="Play" data-i18n-title="graph.play" data-i18n-aria="graph.play"><svg aria-hidden="true"><use href="/static/icons.svg#play"/></svg></button>
+          <button class="icon-button" id="next" title="Next" aria-label="Next" data-i18n-title="graph.next" data-i18n-aria="graph.next"><svg aria-hidden="true"><use href="/static/icons.svg#chevron-right"/></svg></button>
+          <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Message timeline" data-i18n-aria="graph.timelineAria" />
+          <button id="live" class="status" title="Jump to latest message" data-i18n="graph.latest" data-i18n-title="graph.latestTitle">Latest</button>
+        </div>
+        <div class="toolbar graph-tools">
+          <div id="event-count"></div>
+          <div class="segmented" role="group" aria-label="Graph mode" data-i18n-aria="graph.modeGroupAria">
+            <button id="hive-mode" aria-pressed="true" data-i18n="graph.hiveMode">Hive</button>
+            <button id="mentions-mode" aria-pressed="false" data-i18n="graph.mentionsMode">Mentions</button>
+          </div>
+          <select id="speed" aria-label="Playback speed" data-i18n-aria="graph.speedAria">
+            <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+            <option value="2">2×</option><option value="4">4×</option>
+          </select>
+        </div>
+        <div id="graph-layout">
+          <div class="map-pane">
+            <div id="graph-scroll"><div id="graph-stage"></div></div>
+            <div id="legend"></div>
+          </div>
+          <div id="conversation" hidden>
+            <div class="current-turn">
+              <h2><span data-i18n="graph.conversationTitle">Swarm Conversation</span> <span class="meta" id="event-time"></span></h2>
+              <button id="event-preview" title="View this message in Board" data-i18n-title="graph.viewInBoardTitle"></button>
+            </div>
+            <div id="earlier-turns"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <dialog id="member-drawer" aria-labelledby="member-title">
+      <header class="drawer-head">
+        <div><h2 id="member-title"></h2><p id="member-subtitle"></p></div>
+        <button id="drawer-close" class="icon-button" title="Close" aria-label="Close" data-i18n-title="drawer.close" data-i18n-aria="drawer.close" autofocus><svg aria-hidden="true"><use href="/static/icons.svg#x"/></svg></button>
+      </header>
+      <dl id="member-meta"></dl>
+      <h3><span data-i18n="drawer.liveOutput">Live Output</span> <small id="turn-id"></small></h3>
+      <pre id="delta"></pre>
+      <h3 data-i18n="drawer.recentDiff">Recent Changes</h3>
+      <pre id="diff"></pre>
+      <button id="stop" class="danger" data-i18n="drawer.stop">Stop Member</button>
+      <p id="stop-feedback" role="status"></p>
+    </dialog>
+  </body>
+</html>

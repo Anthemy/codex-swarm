@@ -1,0 +1,107 @@
+# `codex-swarm` Architecture Reference
+
+This document describes the runtime architecture, module boundaries, persistence model, and safety invariants of `codex-swarm` (`v0.6.0`).
+
+---
+
+## 1. Repository Layout
+
+```text
+src/
+├── cli.ts                          # CLI entrypoint (install, uninstall, doctor, serve, list, board, watch, export, clean)
+├── mcp-server.ts                   # Single-process stdio MCP server & coordinator/worker dynamic tool router
+├── installer/
+│   └── codex-installer.ts          # Backup-safe ~/.codex/config.toml & ~/.codex/skills/swarm sync + doctor
+├── protocol/
+│   ├── binary-resolver.ts          # Cross-platform native codex / codex.exe resolution (bypasses .cmd/.ps1)
+│   ├── transport.ts                # StdioTransport (NDJSON lines) & WebSocketTransport
+│   ├── app-server-client.ts        # JSON-RPC 2.0 client with bounded startup retry & server-request handling
+│   └── types.ts                    # Typed codex app-server v2 protocol definitions
+├── shared/
+│   ├── constants.ts                # Version, timeouts, reserved names, home path resolution
+│   ├── contracts.ts                # Shared domain interfaces & DTOs
+│   ├── errors.ts                   # Structured SwarmError & error codes
+│   └── paths.ts                    # Canonicalization, root allowlists, glob overlap & writableRoots derivation
+├── store/
+│   └── swarm-store.ts              # Direct node:sqlite WAL database with transactional migrations & recipient index
+├── engine/
+│   ├── auth-tokens.ts              # Per-session UI bearer tokens & HMAC capability helpers
+│   ├── board-engine.ts             # Message posting, byte-budgeted read_board, & swarm_wait coordination
+│   ├── deterministic-monitor.ts    # Zero-token stall, unanswered mention, compaction, & cycle detector
+│   ├── lifecycle-manager.ts        # High-level orchestrator facade wiring store, transport, monitor, & workspaces
+│   ├── mention-router.ts           # Code-block-safe @member, @#channel, and @all mention resolution
+│   ├── roster-manager.ts           # Worker spawn (fork/cold), batch add, model hot-swap, & cascade kill
+│   ├── turn-driver.ts              # Turn execution, streaming deltas/diffs, compaction/quota handling
+│   ├── wakeup-scheduler.ts         # Micro-batched debounced mention wakeups & coordinator wait notifications
+│   ├── worker-transport.ts         # Codex thread/fork/resume config, sandbox policy, & Adversarial Verifier prompt
+│   ├── workspace-manager.ts        # inherit leases, share worktrees + dependency junctions, branch clones, batch merge
+│   └── workspace-ops.ts            # Per-turn fileChange & diff auditing against owned_paths leases
+├── mcp/
+│   ├── tool-schemas.ts             # Zod v4 strict schemas & JSON Schemas for coordinator (4) and worker (3) tools
+│   └── tool-dispatch.ts            # MCP tools/call dispatcher & structured error payload formatter
+└── ui/
+    ├── web-server.ts               # 127.0.0.1 HTTP+SSE server (live + offline read-only modes) & CSP/frame guards
+    ├── tui-watch.ts                # Terminal watch view (live SSE with reconnect + SQLite WAL fallback)
+    └── static/                     # Zero-build ES module Web UI + bilingual i18n (en / zh-CN)
+```
+
+---
+
+## 2. Single-Process Execution Model
+
+1. Codex spawns `node --no-warnings=ExperimentalWarning dist/mcp-server.js` over stdio.
+2. `mcp-server.ts` opens `~/.codex-swarm/state-v3.sqlite` in WAL mode, starts the session-local `127.0.0.1` HTTP+SSE server (when enabled), and initializes `LifecycleManager` + `DeterministicMonitor`.
+3. `AppServerClient` is wrapped lazily (`createLazyAppServerClient`) so read-only MCP inspection does not spawn `codex app-server` until a live thread operation is needed.
+4. On `stdin` EOF/close, `SIGINT`, or `SIGTERM`, the server aborts in-flight MCP calls, clears `board_url`, checkpoints the SQLite WAL, closes active worker/app-server handles, and exits cleanly.
+
+---
+
+## 3. Worker Lifecycle & Forking Strategy
+
+- **Coordinator Template & Forking**: When `fork: "coordinator"` is requested, `WorkerTransport` resolves the coordinator rollout/history (excluding known prior swarm worker threads), bootstraps an ephemeral template thread if needed, and calls `thread/fork(attachToSource: true)` so worker chats remain attached to the swarm rather than cluttering Codex's main chat list.
+- **Worker-to-Worker Forking**: `fork: "<member>"` forks directly from the target worker's thread after waiting for any active turn wind-down barrier.
+- **Capability & Skill Control**:
+  - Default worker config inherits configured MCP servers, plugins, skills, and network access while forcing `mcp_servers.swarm.enabled = false` and `mcp_servers.swarm_direct.enabled = false`.
+  - When `worker_mcp_allowlist`, `CODEX_SWARM_WORKER_MCP_ALLOWLIST`, or member `mcp_allowlist` is set, only allowlisted entries stay enabled and built-in `multi_agent` is disabled.
+  - Passing `skills: [...]` resolves installed skill metadata via `skills/list` and attaches native `SkillUserInput` items on the initial turn.
+- **Parking & Resumption**: Workers do not call `swarm_wait`. When a worker finishes its turn, it transitions to `waiting` (`RUNNING` phase, zero token burn) and wakes via `turn/start` on the next `@mention`. If a worker was evicted/stopped (`thread/unsubscribe`), the next wakeup calls `thread/resume` and re-injects sandbox, `cwd`, and `developerInstructions`.
+
+---
+
+## 4. Relational SQLite WAL & Message Board
+
+`SwarmStore` (`src/store/swarm-store.ts`) manages `state-v3.sqlite` with `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, and `PRAGMA foreign_keys = ON`. Core tables:
+
+- `swarms`: Swarm metadata, `cwd`, `repo_root`, `status` (`ACTIVE` | `COMPLETED` | `ARCHIVED`), `head_seq`, `plan_json`, `board_url`, `ui_token`, `worker_template_thread_id`.
+- `members`: `instance_id` (`<logicalName>#<generation>`), `role`, `phase`, `run_state`, `workspace_mode`, `workspace_path`, `git_branch`, `owned_paths_json`, `channels_json`, `last_read_seq`, `last_delivered_seq`, `compaction_count`, `joined_after_seq`, `left_after_seq`.
+- `channels` & `channel_events`: `main` (immutable) plus topic channels and membership events.
+- `messages` & `message_recipients`: Sequenced `#seq` posts with `kind`, `delivery_mode`, `artifacts_json`, `full_brief_text`, and normalized recipient rows (`message_recipients(swarm_id, target_instance_id, msg_seq)`) for O(matching messages) unread queries.
+- `monitor_alerts`: Active/resolved stall, compaction, and dependency-cycle tracking keys.
+
+### Hybrid Pull & Byte Budgets
+
+- `read_board` enforces a `16 KB` UTF-8 budget across both pinned items (`contract`, `decision`, `blocker`) and sequential messages, returning explicit continuation metadata (`next_since` / pinned truncation notes) while keeping exact `seqs: [N]` reads untruncated.
+- `post_message` piggybacks `unread_mentions` queued during the caller's active turn so peers process follow-up mentions in-turn without redundant cold wakeups.
+- `mention-router.ts` strips fenced code blocks and inline backticks before parsing `@member` and `@#channel` tokens so code snippets never accidentally wake peers.
+
+---
+
+## 5. Workspace Modes & Enforcement
+
+| Mode | Creation | Isolation Mechanism | Integration / Teardown |
+| :--- | :--- | :--- | :--- |
+| `inherit` | Reuses repo `cwd` | Add-time `owned_paths` glob overlap check (`OWNED_PATHS_CONFLICT`), narrowed sandbox `writableRoots`, post-turn `fileChange` + `git diff` audit (`WorkspaceOps`) | Direct edits; coordinator or `verifier` validates integrated tree |
+| `share` | `git worktree add` under `~/.codex-swarm/worktrees/<swarmId>/` | Separate working directory + branch (`swarm/<swarmId>/<name>-<gen>`); auto-links Git-ignored `node_modules`, `.venv`, `venv` | `swarm{action:"merge", names, strategy, acceptance_cmd}` with rollback to `preBatchHead`; dirty `kill` archives to `refs/swarm-archive/...` |
+| `branch` | `git clone --no-hardlinks` under `~/.codex-swarm/clones/<swarmId>/` | Independent Git repository & index state | Same gated batch `merge` & archive-protected `kill` |
+
+---
+
+## 6. Deterministic Monitor & Observability
+
+`DeterministicMonitor` runs a single non-overlapping scan loop (`MONITOR_SCAN_INTERVAL_MS = 15_000`) per owned active swarm, posting `@coordinator` alerts only when actionable:
+
+- `[stall]`: All workers idle with unresolved posts, unanswered actionable `@mention`s, or DFS mention dependency cycles.
+- `[compaction]`: Worker `compaction_count > 2`.
+- `[quota]`: Handled on turn failure by transitioning the worker to `stopped` and notifying `@coordinator` so an in-place `swarm{action:"model"}` hot-swap preserves thread context.
+
+The Web Board (`src/ui/web-server.ts` + `src/ui/static/`) and terminal watcher (`src/ui/tui-watch.ts`) share the same snapshot and SSE contract (`snapshot`, `message_posted`, `member_updated`, `channels_updated`, `plan_updated`, `agent_delta`, `turn_diff`), with offline read-only fallback backed directly by `SwarmStore(..., { readOnly: true })`.

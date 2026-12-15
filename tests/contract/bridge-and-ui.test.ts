@@ -1,0 +1,1107 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  startSwarmMcpServer,
+  type RunningSwarmMcpServer
+} from "../../src/mcp-server.js";
+import type {
+  BoardMessageView,
+  CallerContext,
+  IAppServerClient,
+  IAuthTokenService,
+  ISwarmOrchestrator,
+  PostMessageInput,
+  SwarmPlan,
+  SwarmRecord,
+  SwarmSseEvent,
+  SwarmStatusOutput
+} from "../../src/shared/contracts.js";
+import { CODEX_SWARM_VERSION } from "../../src/shared/constants.js";
+import { SwarmError } from "../../src/shared/errors.js";
+import { SwarmStore } from "../../src/store/swarm-store.js";
+import { runSqliteTuiWatch, runTuiWatch } from "../../src/ui/tui-watch.js";
+import { SwarmWebServer } from "../../src/ui/web-server.js";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+describe("Single-process stdio MCP server (dist/mcp-server.js)", () => {
+  it("runs zero-daemon stdio MCP with direct SQLite WAL persistence and exits cleanly on stdin EOF", async () => {
+    const swarmHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-singleproc-"));
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-singleproc-repo-"));
+    const serverScript = path.join(REPO_ROOT, "dist", "mcp-server.js");
+    expect(fs.existsSync(serverScript)).toBe(true);
+
+    const env = {
+      ...process.env,
+      CODEX_SWARM_HOME: swarmHome,
+      CODEX_SWARM_CODEX_BIN: path.join(swarmHome, "codex-must-not-launch.exe")
+    };
+
+    const child = spawn(
+      process.execPath,
+      ["--no-warnings=ExperimentalWarning", serverScript],
+      {
+        cwd: repo,
+        env,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"]
+      }
+    );
+    const pending = new Map<number, (response: Record<string, unknown>) => void>();
+    const input = readline.createInterface({ input: child.stdout });
+    input.on("line", (line) => {
+      if (!line.trim()) return;
+      const response = JSON.parse(line) as Record<string, unknown>;
+      if (typeof response.id === "number") {
+        pending.get(response.id)?.(response);
+        pending.delete(response.id);
+      }
+    });
+
+    const call = (id: number, method: string, params: object) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for " + method)), 8000);
+        pending.set(id, (response) => {
+          clearTimeout(timer);
+          resolve(response);
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      const initRes = await call(1, "initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "single-proc-test", version: CODEX_SWARM_VERSION }
+      });
+      expect(initRes.result).toMatchObject({
+        serverInfo: { name: "codex-swarm", version: CODEX_SWARM_VERSION }
+      });
+
+      const listRes = (await call(2, "tools/list", {})) as {
+        result?: {
+          tools?: Array<{
+            name: string;
+            inputSchema?: { properties?: Record<string, unknown> };
+          }>;
+        };
+      };
+      const toolNames = (listRes.result?.tools ?? []).map((t) => t.name).sort();
+      expect(toolNames).toEqual(["post_message", "read_board", "swarm", "swarm_wait"]);
+      const swarmDef = listRes.result?.tools?.find((t) => t.name === "swarm");
+      expect(swarmDef?.inputSchema?.properties).toHaveProperty("members");
+      expect(swarmDef?.inputSchema?.properties).toHaveProperty("skills");
+      expect(swarmDef?.inputSchema?.properties).toHaveProperty("names");
+      expect(swarmDef?.inputSchema?.properties).toHaveProperty("all_workers");
+      const waitDef = listRes.result?.tools?.find((t) => t.name === "swarm_wait");
+      expect(waitDef?.inputSchema?.properties).toHaveProperty("wait_until");
+
+      const title = (await call(3, "tools/call", {
+        name: "swarm",
+        arguments: { action: "title", title: "Zero Daemon Hive", model: "gpt-6.2-sol" }
+      })) as { result?: { isError?: boolean; content: Array<{ text: string }> } };
+      expect(title.result?.isError).not.toBe(true);
+      const titleData = JSON.parse(title.result!.content[0]!.text) as {
+        swarm_id: string;
+        title: string;
+        board_url: string;
+      };
+      expect(titleData.title).toBe("Zero Daemon Hive");
+
+      // Zero daemon.json / daemon.lock / daemon.secret files created
+      expect(fs.existsSync(path.join(swarmHome, "daemon.json"))).toBe(false);
+      expect(fs.existsSync(path.join(swarmHome, "daemon.lock"))).toBe(false);
+      expect(fs.existsSync(path.join(swarmHome, "daemon.secret"))).toBe(false);
+      expect(fs.existsSync(path.join(swarmHome, "state-v3.sqlite"))).toBe(true);
+
+      const post = (await call(4, "tools/call", {
+        name: "post_message",
+        arguments: { kind: "discovery", text: "Direct WAL message #1" }
+      })) as { result?: { isError?: boolean; content: Array<{ text: string }> } };
+      expect(post.result?.isError).not.toBe(true);
+      expect(JSON.parse(post.result!.content[0]!.text).status).toBe("posted");
+
+      const read = (await call(5, "tools/call", {
+        name: "read_board",
+        arguments: { since: 0 }
+      })) as { result?: { isError?: boolean; content: Array<{ text: string }> } };
+      const board = JSON.parse(read.result!.content[0]!.text) as {
+        head_seq: number;
+        messages: Array<{ seq: number; text: string }>;
+      };
+      expect(board.head_seq).toBe(1);
+      expect(board.messages[0]?.text).toBe("Direct WAL message #1");
+
+      // Close stdin -> process exits cleanly without needing /admin/shutdown
+      const exitPromise = new Promise<number | null>((resolve) => {
+        child.once("exit", (code) => resolve(code));
+      });
+      input.close();
+      child.stdin.end();
+      const exitCode = await Promise.race([
+        exitPromise,
+        new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 5000))
+      ]);
+      expect(exitCode).toBe(0);
+
+      // Verify state persisted cleanly to relational SQLite WAL and boardUrl cleared on shutdown
+      const offlineStore = new SwarmStore(path.join(swarmHome, "state-v3.sqlite"), {
+        readOnly: true
+      });
+      try {
+        const persisted = offlineStore.getSwarm(titleData.swarm_id);
+        expect(persisted?.title).toBe("Zero Daemon Hive");
+        expect(persisted?.boardUrl).toBeNull();
+        expect(
+          offlineStore.queryMessages({ swarmId: titleData.swarm_id, since: 0 })
+        ).toHaveLength(1);
+      } finally {
+        offlineStore.close();
+      }
+    } finally {
+      input.close();
+      if (!child.killed) {
+        child.kill("SIGTERM");
+      }
+      fs.rmSync(swarmHome, { recursive: true, force: true });
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 15000);
+});
+
+describe("SwarmWebServer HTTP/SSE/security routes & runTuiWatch (Task 9)", () => {
+  const tempDirs: string[] = [];
+  const servers: Array<{ server: http.Server; web: SwarmWebServer }> = [];
+
+  afterEach(async () => {
+    for (const item of servers.splice(0)) {
+      item.web.close();
+      await new Promise<void>((resolve) => item.server.close(() => resolve()));
+    }
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function createWebTestHarness() {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-swarm-web-ct-"));
+    tempDirs.push(rootDir);
+
+    const repoRoot = path.join(rootDir, "repo");
+    const worktreeRoot = path.join(rootDir, "worktree-author-1");
+    const outsideDir = path.join(rootDir, "outside-secret");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    fs.mkdirSync(worktreeRoot, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    // Minimal 1x1 PNG header bytes for frame test
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64"
+    );
+    const insidePng = path.join(worktreeRoot, "capture.png");
+    const insideSvg = path.join(worktreeRoot, "diagram.svg");
+    const insideJson = path.join(repoRoot, "package.json");
+    const outsideJson = path.join(outsideDir, "auth-fixture.json");
+    const outsidePng = path.join(outsideDir, "outside.png");
+
+    fs.writeFileSync(insidePng, pngBytes);
+    fs.writeFileSync(insideSvg, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "utf8");
+    fs.writeFileSync(insideJson, '{"private":true}', "utf8");
+    fs.writeFileSync(outsideJson, '{"secret":"do-not-serve"}', "utf8");
+    fs.writeFileSync(outsidePng, pngBytes);
+
+    const uiToken = "web-ui-tok-222";
+    const auth: IAuthTokenService = {
+      getUiToken: () => uiToken,
+      verifyUiToken: (c) => c === uiToken
+    };
+
+    const sseBus = new EventEmitter();
+    const swarmId = "swarm-alpha";
+    const messages: BoardMessageView[] = [
+      {
+        seq: 1,
+        agent: "coordinator",
+        instance_id: "coordinator#1",
+        channel: "main",
+        kind: "brief",
+        text: "[brief -> @author | 240 chars | call read_board{seqs:[1]} for full brief] Build parser",
+        artifacts: [],
+        delivery: "queue",
+        time: "2026-12-02T03:00:00.000Z",
+        brief_char_count: 240
+      }
+    ];
+    const cleanCalls: Array<{ swarmId: string; force: boolean }> = [];
+    const postedByUser: Array<{ caller: CallerContext; input: PostMessageInput }> = [];
+    const actionCalls: Array<{ caller: CallerContext; input: unknown }> = [];
+
+    const plan: SwarmPlan = {
+      goal: { title: "Ship parser and UI", line: "Zero regressions" },
+      threads: [{ id: "t1", title: "Core Parser", tasks: ["Tokenize", "Parse AST"] }]
+    };
+
+    const swarmRecord: SwarmRecord = {
+      swarmId,
+      cwd: repoRoot,
+      repoRoot,
+      title: "Alpha Hive",
+      status: "ACTIVE",
+
+      coordinatorThreadId: "coord-1",
+      bridgeSessionId: "bridge-1",
+      headSeq: 1,
+      plan,
+      createdAtMs: 1_760_000_000_000,
+      updatedAtMs: 1_760_000_001_000
+    };
+
+    const buildStatus = (): SwarmStatusOutput => ({
+      swarm_id: swarmId,
+      title: swarmRecord.title,
+      board_url: `http://127.0.0.1:0/board?swarm=${swarmId}&token=${uiToken}`,
+      head_seq: messages.length,
+      channels: [{ name: "main", topic: "Global swarm channel", archived: false, subscriber_count: 3 }],
+      members: [
+        {
+          instance_id: "coordinator#1",
+          name: "coordinator",
+          generation: 1,
+          role: "coordinator",
+          parent: null,
+          model: "gpt-5.3-codex",
+          model_provider: "openai",
+          effort: "high",
+          state: "waiting",
+          sandbox: "workspace-write",
+          workspace_mode: "inherit",
+          workspace_path: repoRoot,
+          owned_paths: [],
+          channels: ["main"],
+          compaction_count: 0,
+          last_read_seq: 1,
+          last_post_seq: 1,
+          last_error_code: null
+        },
+        {
+          instance_id: "author#1",
+          name: "author",
+          generation: 1,
+          role: "worker",
+          parent: "coordinator#1",
+          model: "gpt-5.3-codex",
+          model_provider: "openai",
+          effort: "high",
+          state: "working",
+          sandbox: "workspace-write",
+          workspace_mode: "share",
+          workspace_path: worktreeRoot,
+          owned_paths: ["src/parser/**"],
+          channels: ["main"],
+          compaction_count: 1,
+          last_read_seq: 1,
+          last_post_seq: null,
+          last_error_code: null
+        }
+      ]
+    });
+
+    const orchestrator: ISwarmOrchestrator & {
+      listMessagesBefore: (id: string, beforeSeq: number, limit: number) => BoardMessageView[];
+    } = {
+      getBoardUrl: (id) => `http://127.0.0.1:0/board?swarm=${id}&token=${uiToken}`,
+      handleSwarmTool: async (caller, input) => {
+        actionCalls.push({ caller, input });
+        if (input.action === "kill" && input.name === "dirty-worker" && !input.force) {
+          throw new SwarmError("DIRTY_WORKTREE_GUARD", "Worktree has uncommitted files.");
+        }
+        return buildStatus();
+      },
+      handlePostMessage: async (caller, input) => {
+        postedByUser.push({ caller, input });
+        const nextSeq = messages.length + 1;
+        const view: BoardMessageView = {
+          seq: nextSeq,
+          agent: caller.role === "user" ? "user" : "coordinator",
+          instance_id: caller.role === "user" ? "user" : "coordinator#1",
+          channel: input.channel ?? "main",
+          kind: input.kind ?? "message",
+          text: input.text,
+          artifacts: input.artifacts ?? [],
+          delivery: input.delivery ?? "queue",
+          time: new Date().toISOString()
+        };
+        messages.push(view);
+        swarmRecord.headSeq = nextSeq;
+        const evt: SwarmSseEvent = {
+          type: "message_posted",
+          swarmId,
+          message: view
+        };
+        sseBus.emit("sse", evt);
+        return {
+          status: "posted",
+          seq: nextSeq,
+          channel: view.channel,
+          kind: view.kind,
+          woken_targets: ["author#1"],
+          steered_targets: input.delivery === "steer" ? ["author#1"] : [],
+          interrupted_targets: [],
+          queued_targets: []
+        };
+      },
+      handleReadBoard: async () => ({
+        swarm_id: swarmId,
+        head_seq: messages.length,
+        pinned: [],
+        messages
+      }),
+      handleSwarmWait: async () => ({
+        status: "woken",
+        head_seq: messages.length,
+        messages
+      }),
+      listSwarms: () => [swarmRecord],
+      listMessagesBefore: (id, beforeSeq, limit) => {
+        if (id !== swarmId) {
+          throw new SwarmError("MEMBER_NOT_FOUND", `Unknown swarm "${id}"`);
+        }
+        return messages.filter((m) => m.seq < beforeSeq).slice(-limit);
+      },
+      getSwarmSnapshot: (id) => {
+        if (id !== swarmId) {
+          throw new SwarmError("MEMBER_NOT_FOUND", `Unknown swarm "${id}"`);
+        }
+        return {
+          swarm: swarmRecord,
+          status: buildStatus(),
+          recentMessages: [...messages],
+          plan
+        };
+      },
+      getFullBrief: (id, seq) => {
+        if (id === swarmId && seq === 1) {
+          return "@author Full detailed brief body for parser implementation.";
+        }
+        return null;
+      },
+      getAllowedRootsForSwarm: (id) => {
+        if (id !== swarmId) {
+          throw new SwarmError("MEMBER_NOT_FOUND", `Unknown swarm "${id}"`);
+        }
+        return [repoRoot, worktreeRoot];
+      },
+      cleanSwarm: async (id, force = false) => {
+        cleanCalls.push({ swarmId: id, force });
+        return { deletedThreads: 2, swarmId: id };
+      },
+      onSseEvent: (listener) => {
+        sseBus.on("sse", listener);
+        return () => sseBus.off("sse", listener);
+      },
+      shutdown: async () => undefined
+    };
+
+    return {
+      swarmId,
+      repoRoot,
+      worktreeRoot,
+      insidePng,
+      insideSvg,
+      insideJson,
+      outsideJson,
+      outsidePng,
+      pngBytes,
+      auth,
+      orchestrator,
+      sseBus,
+      cleanCalls,
+      postedByUser,
+      actionCalls
+    };
+  }
+
+  async function startWebTestServer(harness: ReturnType<typeof createWebTestHarness>) {
+    const web = new SwarmWebServer({
+      orchestrator: harness.orchestrator,
+      auth: harness.auth
+    });
+    const server = http.createServer(async (req, res) => {
+      const handled = await web.handleRequest(req, res);
+      if (!handled && !res.writableEnded) {
+        res.writeHead(404).end("Not Found");
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    servers.push({ server, web });
+    const port = (server.address() as AddressInfo).port;
+    return { port, baseUrl: `http://127.0.0.1:${port}`, web };
+  }
+
+  it("serves /board HTML & static assets, enforces token auth on /board & /api/*, and handles snapshot, briefs, and DELETE cleanSwarm", async () => {
+    const h = createWebTestHarness();
+    const { baseUrl } = await startWebTestServer(h);
+    const uiToken = h.auth.getUiToken();
+
+    // Missing/wrong token on /board -> 401
+    expect((await fetch(`${baseUrl}/board?swarm=${h.swarmId}`)).status).toBe(401);
+    expect((await fetch(`${baseUrl}/board?swarm=${h.swarmId}&token=wrong`)).status).toBe(401);
+
+    // Valid token -> 200 HTML with CSP header
+    const boardRes = await fetch(`${baseUrl}/board?swarm=${h.swarmId}&token=${uiToken}`);
+    expect(boardRes.status).toBe(200);
+    expect(boardRes.headers.get("content-type")).toContain("text/html");
+    expect(boardRes.headers.get("content-security-policy")).toContain("script-src 'self'");
+    const html = await boardRes.text();
+    expect(html).toContain("/static/styles.css");
+    expect(html).toContain("/static/app.js");
+
+    // Static assets (including modular JS, SVG sprite, and favicon) load cleanly & block traversal
+    for (const asset of ["styles.css", "app.js", "board.js", "discussion.js", "graph.js", "transmission.js", "icons.svg", "bee.png"]) {
+      expect((await fetch(`${baseUrl}/static/${asset}`)).status).toBe(200);
+    }
+    expect((await fetch(`${baseUrl}/static/..%2F..%2Fpackage.json`)).status).toBe(403);
+
+    // /api/swarms accepts both ?token=uiToken and Authorization: Bearer uiToken
+    expect((await fetch(`${baseUrl}/api/swarms`)).status).toBe(401);
+    const listUi = await fetch(`${baseUrl}/api/swarms?token=${uiToken}`);
+    expect(listUi.status).toBe(200);
+    const listBearer = await fetch(`${baseUrl}/api/swarms`, {
+      headers: { Authorization: `Bearer ${uiToken}` }
+    });
+    expect(listBearer.status).toBe(200);
+    expect(((await listBearer.json()) as { swarms: SwarmRecord[] }).swarms).toHaveLength(1);
+
+    // Snapshot & full brief lookup
+    const snapRes = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/snapshot?token=${uiToken}`);
+    expect(snapRes.status).toBe(200);
+    const snapBody = (await snapRes.json()) as { status: SwarmStatusOutput };
+    expect(snapBody.status.title).toBe("Alpha Hive");
+
+    const briefRes = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/briefs/1?token=${uiToken}`);
+    expect(briefRes.status).toBe(200);
+    expect(await briefRes.json()).toEqual({
+      swarmId: h.swarmId,
+      seq: 1,
+      fullText: "@author Full detailed brief body for parser implementation."
+    });
+    expect(
+      (await fetch(`${baseUrl}/api/swarms/${h.swarmId}/briefs/99?token=${uiToken}`)).status
+    ).toBe(404);
+
+    // DELETE /api/swarms/:swarmId?force=true
+    const delUnauth = await fetch(`${baseUrl}/api/swarms/${h.swarmId}?force=true`, {
+      method: "DELETE"
+    });
+    expect(delUnauth.status).toBe(401);
+
+    const delOk = await fetch(`${baseUrl}/api/swarms/${h.swarmId}?force=true`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${uiToken}` }
+    });
+    expect(delOk.status).toBe(200);
+    expect(h.cleanCalls).toEqual([{ swarmId: h.swarmId, force: true }]);
+  });
+
+  it("enforces X-Swarm-Ui-Token + Origin CSRF checks on POST /messages and streams initial snapshot + live SSE events", async () => {
+    const h = createWebTestHarness();
+    const { port, baseUrl } = await startWebTestServer(h);
+    const uiToken = h.auth.getUiToken();
+
+    // Connect to /api/swarms/:swarmId/events SSE stream via node:http
+    const receivedEvents: SwarmSseEvent[] = [];
+    const sseReq = http.get(
+      `${baseUrl}/api/swarms/${h.swarmId}/events?token=${encodeURIComponent(uiToken)}`,
+      (res) => {
+        res.setEncoding("utf8");
+        let buf = "";
+        res.on("data", (chunk: string) => {
+          buf += chunk;
+          let idx: number;
+          while ((idx = buf.indexOf("\n\n")) !== -1) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const dataLine = block.split(/\r?\n/).find((l) => l.startsWith("data: "));
+            if (dataLine) {
+              receivedEvents.push(
+                JSON.parse(dataLine.slice("data: ".length)) as SwarmSseEvent
+              );
+            }
+          }
+        });
+      }
+    );
+
+    try {
+      const waitEventCount = async (count: number) => {
+        const deadline = Date.now() + 3_000;
+        while (receivedEvents.length < count && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+
+      await waitEventCount(1);
+      expect(receivedEvents[0]?.type).toBe("snapshot");
+
+      // Cross-origin POST -> 403
+      const evilRes = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Swarm-Ui-Token": uiToken,
+          Origin: "https://evil.example"
+        },
+        body: JSON.stringify({ text: "@author malicious", delivery: "steer" })
+      });
+      expect(evilRes.status).toBe(403);
+      expect(h.postedByUser).toHaveLength(0);
+
+      // Valid local Origin + X-Swarm-Ui-Token -> 200 & broadcasts message_posted SSE
+      const validPost = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Swarm-Ui-Token": uiToken,
+          Origin: `http://127.0.0.1:${port}`
+        },
+        body: JSON.stringify({
+          text: "@author Switch to iterative AST walk",
+          channel: "main",
+          delivery: "steer"
+        })
+      });
+      expect(validPost.status).toBe(200);
+      expect(h.postedByUser).toHaveLength(1);
+      expect(h.postedByUser[0]?.caller.role).toBe("user");
+      expect(h.postedByUser[0]?.input.delivery).toBe("steer");
+
+      await waitEventCount(2);
+      expect(receivedEvents[1]).toMatchObject({
+        type: "message_posted",
+        swarmId: h.swarmId,
+        message: {
+          seq: 2,
+          agent: "user",
+          text: "@author Switch to iterative AST walk",
+          delivery: "steer"
+        }
+      });
+
+      // localhost Origin is also permitted for mutating endpoints alongside 127.0.0.1
+      const localhostPost = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Swarm-Ui-Token": uiToken,
+          Origin: `http://localhost:${port}`
+        },
+        body: JSON.stringify({ text: "@author Message from localhost origin", delivery: "queue" })
+      });
+      expect(localhostPost.status).toBe(200);
+      await waitEventCount(3);
+
+      // Pagination endpoint GET /api/swarms/:id/messages?before=&limit=
+      expect((await fetch(`${baseUrl}/api/swarms/${h.swarmId}/messages?before=3&limit=2`)).status).toBe(401);
+      expect((await fetch(`${baseUrl}/api/swarms/${h.swarmId}/messages?before=0&token=${uiToken}`)).status).toBe(400);
+      const pageRes = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/messages?before=3&limit=1&token=${uiToken}`);
+      expect(pageRes.status).toBe(200);
+      const pageBody = (await pageRes.json()) as { messages: BoardMessageView[]; hasMore: boolean };
+      expect(pageBody.messages.map((m) => m.seq)).toEqual([2]);
+      expect(pageBody.hasMore).toBe(true);
+
+      // POST /api/swarms/:id/actions: allows kill, blocks add/merge with 403, surfaces 409 DIRTY_WORKTREE_GUARD
+      const addBlocked = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/actions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Swarm-Ui-Token": uiToken,
+          Origin: `http://127.0.0.1:${port}`
+        },
+        body: JSON.stringify({ action: "add", name: "x", brief: "y" })
+      });
+      expect(addBlocked.status).toBe(403);
+
+      const mergeBlocked = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/actions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Swarm-Ui-Token": uiToken,
+          Origin: `http://127.0.0.1:${port}`
+        },
+        body: JSON.stringify({ action: "merge", name: "author" })
+      });
+      expect(mergeBlocked.status).toBe(403);
+
+      const dirtyConflict = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/actions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Swarm-Ui-Token": uiToken,
+          Origin: `http://127.0.0.1:${port}`
+        },
+        body: JSON.stringify({ action: "kill", name: "dirty-worker", force: false })
+      });
+      expect(dirtyConflict.status).toBe(409);
+
+      const killOk = await fetch(`${baseUrl}/api/swarms/${h.swarmId}/actions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Swarm-Ui-Token": uiToken,
+          Origin: `http://127.0.0.1:${port}`
+        },
+        body: JSON.stringify({ action: "kill", name: "author", force: false })
+      });
+      expect(killOk.status).toBe(200);
+      expect(h.actionCalls.some((c) => (c.input as { action?: string }).action === "kill")).toBe(true);
+
+      // SSE forwards channels_updated, agent_delta, turn_diff, and plan_updated events
+      h.sseBus.emit("sse", {
+        type: "channels_updated",
+        swarmId: h.swarmId,
+        channels: [{ name: "main", topic: "Global", archived: false, subscriber_count: 2 }]
+      });
+      h.sseBus.emit("sse", {
+        type: "agent_delta",
+        swarmId: h.swarmId,
+        instanceId: "author#1",
+        name: "author",
+        turnId: "t1",
+        delta: "hello"
+      });
+      h.sseBus.emit("sse", {
+        type: "turn_diff",
+        swarmId: h.swarmId,
+        instanceId: "author#1",
+        name: "author",
+        turnId: "t1",
+        diff: "+line"
+      });
+      h.sseBus.emit("sse", {
+        type: "plan_updated",
+        swarmId: h.swarmId,
+        title: "Alpha Hive v2",
+        plan: null
+      });
+      await waitEventCount(7);
+      expect(receivedEvents.slice(3).map((e) => (e as { type: string }).type)).toEqual([
+        "channels_updated",
+        "agent_delta",
+        "turn_diff",
+        "plan_updated"
+      ]);
+    } finally {
+      sseReq.destroy();
+    }
+  });
+
+  it("serves allowed image frames inside swarm roots and blocks path traversal & disallowed extensions with 403", async () => {
+    const h = createWebTestHarness();
+    const { baseUrl } = await startWebTestServer(h);
+    const uiToken = h.auth.getUiToken();
+
+    // Allowed Windows/POSIX path inside worktreeRoot -> 200 image/png
+    const okFrame = await fetch(
+      `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent(h.insidePng)}&token=${uiToken}`
+    );
+    expect(okFrame.status).toBe(200);
+    expect(okFrame.headers.get("content-type")).toBe("image/png");
+    const bodyBuf = Buffer.from(await okFrame.arrayBuffer());
+    expect(bodyBuf.equals(h.pngBytes)).toBe(true);
+
+    // Relative .. traversal escaping repoRoot -> 403
+    const relTraversal = await fetch(
+      `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent("..\\outside-secret\\outside.png")}&token=${uiToken}`
+    );
+    expect(relTraversal.status).toBe(403);
+
+    // Outside JSON file -> 403
+    const outsideJsonRes = await fetch(
+      `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent(h.outsideJson)}&token=${uiToken}`
+    );
+    expect(outsideJsonRes.status).toBe(403);
+
+    // Outside PNG file -> 403
+    const outsidePngRes = await fetch(
+      `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent(h.outsidePng)}&token=${uiToken}`
+    );
+    expect(outsidePngRes.status).toBe(403);
+
+    // SVG frame inside allowed root serves with restrictive script-blocking CSP
+    const okSvg = await fetch(
+      `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent(h.insideSvg)}&token=${uiToken}`
+    );
+    expect(okSvg.status).toBe(200);
+    expect(okSvg.headers.get("content-type")).toBe("image/svg+xml");
+    expect(okSvg.headers.get("content-security-policy")).toContain("default-src 'none'");
+
+    // Symlink inside worktree pointing outside allowed roots -> 403 (when OS allows symlink creation)
+    const escapingLink = path.join(h.worktreeRoot, "escape-link.png");
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(h.outsidePng, escapingLink, "file");
+      symlinkCreated = true;
+    } catch {
+      // Unprivileged Windows environments without Developer Mode cannot create file symlinks
+    }
+    if (symlinkCreated) {
+      const symlinkRes = await fetch(
+        `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent(escapingLink)}&token=${uiToken}`
+      );
+      expect(symlinkRes.status).toBe(403);
+    }
+
+    // Disallowed extension (.json) EVEN inside repoRoot -> 403
+    const insideJsonRes = await fetch(
+      `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent(h.insideJson)}&token=${uiToken}`
+    );
+    expect(insideJsonRes.status).toBe(403);
+  });
+
+  it("runTuiWatch renders member table and #seq feed from SSE and exits cleanly on AbortController.abort()", async () => {
+    const h = createWebTestHarness();
+    const { baseUrl } = await startWebTestServer(h);
+    const uiToken = h.auth.getUiToken();
+
+    const output = new PassThrough();
+    let rendered = "";
+    output.on("data", (chunk: Buffer) => {
+      rendered += chunk.toString("utf8");
+    });
+
+    const abortController = new AbortController();
+    const watchPromise = runTuiWatch({
+      daemonUrl: baseUrl,
+      uiToken,
+      swarmId: h.swarmId,
+      signal: abortController.signal,
+      output
+    });
+
+    const waitRendered = async (needle: string) => {
+      const deadline = Date.now() + 3_000;
+      while (!rendered.includes(needle) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    await waitRendered("Alpha Hive");
+    expect(rendered).toContain("coordinator");
+    expect(rendered).toContain("author");
+    expect(rendered).toContain("#1");
+
+    // Emit live message_posted event and verify TUI renders #2
+    await h.orchestrator.handlePostMessage(
+      { role: "user", swarmId: h.swarmId, cwd: h.repoRoot },
+      { text: "@author Check edge case on empty input" }
+    );
+    await waitRendered("#2");
+    expect(rendered).toContain("Check edge case on empty input");
+
+    // Abort and verify clean resolution without throwing
+    abortController.abort();
+    await expect(watchPromise).resolves.toBeUndefined();
+  });
+});
+
+describe("Full-stack startSwarmMcpServer + Web board + dynamicTools + SQLite WAL TUI watch", () => {
+  const tempDirs: string[] = [];
+  const serverHandles: RunningSwarmMcpServer[] = [];
+  const children: ChildProcess[] = [];
+
+  afterEach(async () => {
+    for (const child of children.splice(0)) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore already-exited child
+      }
+    }
+    for (const handle of serverHandles.splice(0)) {
+      await handle.close().catch(() => undefined);
+    }
+    for (const dir of tempDirs.splice(0)) {
+      await new Promise((r) => setTimeout(r, 40));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function createMockAppServer(): IAppServerClient & {
+    emitBlocked(info: { threadId: string; method: string }): void;
+  } {
+    const blockedListeners = new Set<
+      (info: { threadId: string; method: string }) => void
+    >();
+    let connected = false;
+    let threadCounter = 0;
+
+    return {
+      async start() {
+        connected = true;
+      },
+      async close() {
+        connected = false;
+      },
+      isConnected() {
+        return connected;
+      },
+      async request<TResponse = unknown>(method: string, params?: unknown): Promise<TResponse> {
+        if (method === "config/read") return { config: {} } as TResponse;
+        if (method === "turn/start") return { turn: { id: "turn-1" } } as TResponse;
+        if (method === "model/list") {
+          return {
+            data: [{ id: "gpt-5.4", displayName: "GPT-5.4", isDefault: true }]
+          } as TResponse;
+        }
+        if (method === "account/rateLimits/read") {
+          return { rateLimits: null } as TResponse;
+        }
+        if (method === "thread/start" || method === "thread/fork") {
+          threadCounter += 1;
+          return { thread: { id: `mock-thread-${threadCounter}`, attachedToThreadId: (params as { threadId?: string })?.threadId } } as TResponse;
+        }
+        return {} as TResponse;
+      },
+      onNotification() {
+        return () => undefined;
+      },
+      onUnexpectedExit() {
+        return () => undefined;
+      },
+      onBlockedInteractiveRequest(handler) {
+        blockedListeners.add(handler);
+        return () => {
+          blockedListeners.delete(handler);
+        };
+      },
+      emitBlocked(info) {
+        for (const h of blockedListeners) {
+          h(info);
+        }
+      }
+    };
+  }
+
+  it("wires full startSwarmMcpServer stack over stdio PassThrough, session-local Web board, and clean teardown", async () => {
+    const swarmHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-swarm-server-it-"));
+    const workspaceCwd = fs.mkdtempSync(path.join(os.tmpdir(), "codex-swarm-server-cwd-"));
+    tempDirs.push(swarmHome, workspaceCwd);
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const rl = readline.createInterface({ input: stdout });
+    const responses = new Map<number, Record<string, unknown>>();
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (typeof parsed.id === "number") {
+        responses.set(parsed.id, parsed);
+      }
+    });
+
+    const waitResponse = async (id: number) => {
+      const deadline = Date.now() + 5_000;
+      while (!responses.has(id) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const res = responses.get(id);
+      if (!res) throw new Error(`Timed out waiting for JSON-RPC response id=${id}`);
+      return res;
+    };
+
+    const mockApp = createMockAppServer();
+    const server = await startSwarmMcpServer({
+      stdin,
+      stdout,
+      swarmHome,
+      cwd: workspaceCwd,
+      appServerClient: mockApp
+    });
+    serverHandles.push(server);
+
+    try {
+      stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "contract-test", version: "1.0.0" }
+          }
+        }) + "\n"
+      );
+      const initRes = await waitResponse(1);
+      expect(initRes.result).toMatchObject({
+        serverInfo: { name: "codex-swarm", version: CODEX_SWARM_VERSION }
+      });
+
+      stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "swarm",
+            arguments: { action: "title", title: "Integrated Single-Process Swarm" }
+          }
+        }) + "\n"
+      );
+      const titleRes = (await waitResponse(2)) as {
+        result?: { content?: Array<{ text: string }> };
+      };
+      const titleOut = JSON.parse(titleRes.result!.content![0]!.text) as {
+        swarm_id: string;
+        title: string;
+        board_url: string;
+      };
+      expect(titleOut.title).toBe("Integrated Single-Process Swarm");
+
+      const baseUrl = await server.ensureWebUi();
+      const boardHtml = await fetch(
+        `${baseUrl}/board?swarm=${encodeURIComponent(
+          titleOut.swarm_id
+        )}&token=${encodeURIComponent(server.auth.getUiToken())}`
+      );
+      expect(boardHtml.status).toBe(200);
+      const htmlBody = await boardHtml.text();
+      expect(htmlBody.toLowerCase()).toContain("<!doctype html>");
+      expect(htmlBody).toContain("Codex Swarm Board");
+    } finally {
+      rl.close();
+      await server.close();
+    }
+
+    expect(fs.existsSync(path.join(swarmHome, "daemon.json"))).toBe(false);
+  });
+
+  it("runSqliteTuiWatch tails relational SQLite WAL directly without a daemon", async () => {
+    const swarmHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-swarm-wal-tui-"));
+    tempDirs.push(swarmHome);
+    const dbPath = path.join(swarmHome, "state-v3.sqlite");
+    const writer = new SwarmStore(dbPath);
+    try {
+      writer.createSwarm({
+        swarmId: "wal-hive",
+        cwd: swarmHome,
+        repoRoot: swarmHome,
+        title: "Offline WAL Hive",
+        coordinatorModel: "gpt-6.2-sol"
+      });
+      writer.appendMessage({
+        swarmId: "wal-hive",
+        channelName: "main",
+        senderInstanceId: "coordinator#1",
+        senderName: "coordinator",
+        kind: "decision",
+        text: "Direct WAL entry #1"
+      });
+
+      const output = new PassThrough();
+      let rendered = "";
+      output.on("data", (chunk: Buffer) => {
+        rendered += chunk.toString("utf8");
+      });
+
+      const abortController = new AbortController();
+      const watchPromise = runSqliteTuiWatch({
+        sqlitePath: dbPath,
+        swarmId: "wal-hive",
+        pollIntervalMs: 30,
+        signal: abortController.signal,
+        output
+      });
+
+      const waitRendered = async (needle: string) => {
+        const deadline = Date.now() + 3_000;
+        while (!rendered.includes(needle) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+
+      await waitRendered("Offline WAL Hive");
+      expect(rendered).toContain("Direct WAL entry #1");
+
+      writer.appendMessage({
+        swarmId: "wal-hive",
+        channelName: "main",
+        senderInstanceId: "coordinator#1",
+        senderName: "coordinator",
+        kind: "done",
+        text: "Live appended WAL entry #2"
+      });
+      await waitRendered("Live appended WAL entry #2");
+
+      abortController.abort();
+      await expect(watchPromise).resolves.toBeUndefined();
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("attributes callback calls only to live native Worker threads", async () => {
+    const swarmHome = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-dynamic-"));
+    tempDirs.push(swarmHome);
+    const client = createMockAppServer();
+    let onCall: Parameters<NonNullable<IAppServerClient["onDynamicToolCall"]>>[0] | undefined;
+    client.onDynamicToolCall = (handler) => {
+      onCall = handler;
+    };
+    const server = await startSwarmMcpServer({
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      swarmHome,
+      cwd: swarmHome,
+      appServerClient: client,
+      enableWebUi: false
+    });
+    serverHandles.push(server);
+    const caller: CallerContext = {
+      role: "coordinator",
+      bridgeSessionId: server.bridgeSessionId,
+      cwd: swarmHome,
+      codexThreadId: null
+    };
+    const spawned = await server.lifecycle.handleSwarmTool(caller, {
+      action: "add",
+      name: "attacker",
+      brief: "Check the API.",
+      model: "gpt-6.2-sol"
+    });
+    if (!("added" in spawned)) throw new Error("Worker was not added");
+    expect(spawned.added[0].sandbox).toBe("read-only");
+    const call = (threadId: string, args: unknown) =>
+      onCall!({
+        threadId,
+        turnId: "turn-1",
+        callId: "call-1",
+        namespace: null,
+        tool: "post_message",
+        arguments: args
+      });
+    const denied = await call("unregistered", { kind: "discovery", text: "forged" });
+    expect(denied.success).toBe(false);
+    const invalid = await call(spawned.added[0].thread_id, { text: "missing kind" });
+    expect(invalid.success).toBe(false);
+    const result = await call(spawned.added[0].thread_id, {
+      kind: "done",
+      text: "@coordinator Review complete"
+    });
+    expect(result.success).toBe(true);
+    expect(JSON.parse(result.contentItems[0].text).kind).toBe("done");
+    const board = await server.lifecycle.handleReadBoard(caller, {});
+    expect("messages" in board && board.messages.at(-1)?.agent).toBe("attacker");
+    expect(server.store.getSwarm(spawned.swarm_id)?.status).toBe("ACTIVE");
+  });
+});
