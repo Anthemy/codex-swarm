@@ -1089,11 +1089,62 @@ export class WorkspaceManager implements IWorkspaceManager {
     });
   }
 
+  private async ensureLocalGitExcludeEntries(
+    wtPath: string,
+    names: readonly string[]
+  ): Promise<void> {
+    if (names.length === 0) {
+      return;
+    }
+    try {
+      const { stdout } = await this.runGit([
+        "-C",
+        wtPath,
+        "rev-parse",
+        "--git-path",
+        "info/exclude"
+      ]);
+      const rawExcludePath = stdout.trim();
+      if (!rawExcludePath) {
+        return;
+      }
+      const excludePath = path.isAbsolute(rawExcludePath)
+        ? rawExcludePath
+        : path.resolve(wtPath, rawExcludePath);
+      fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+      const existingRaw = fs.existsSync(excludePath)
+        ? fs.readFileSync(excludePath, "utf8")
+        : "";
+      const existingLines = new Set(
+        existingRaw
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+      );
+      const missingEntries = names
+        .map((name) => `/${name}`)
+        .filter((entry) => !existingLines.has(entry) && !existingLines.has(entry.slice(1)));
+      if (missingEntries.length === 0) {
+        return;
+      }
+      const header = "# codex-swarm managed dependency symlinks";
+      const prefix =
+        existingRaw.length > 0 && !existingRaw.endsWith("\n") ? "\n" : "";
+      const block = existingLines.has(header)
+        ? `${missingEntries.join("\n")}\n`
+        : `${header}\n${missingEntries.join("\n")}\n`;
+      fs.appendFileSync(excludePath, `${prefix}${block}`, "utf8");
+    } catch {
+      // Best-effort local exclude update; do not break worktree creation
+    }
+  }
+
   private async createManagedDependencyJunctions(
     repoRoot: string,
     wtPath: string
   ): Promise<ManagedJunctionEntry[]> {
     const created: ManagedJunctionEntry[] = [];
+    const posixUnignoredNames: string[] = [];
     const linkType = process.platform === "win32" ? "junction" : "dir";
 
     for (const dirName of CANDIDATE_DEPENDENCY_DIRS) {
@@ -1113,9 +1164,16 @@ export class WorkspaceManager implements IWorkspaceManager {
           srcDir,
           destDir
         });
+        if (process.platform !== "win32" && !(await this.isGitIgnored(wtPath, dirName))) {
+          posixUnignoredNames.push(dirName);
+        }
       } catch {
         // Skip candidate if OS denies symlink creation
       }
+    }
+
+    if (posixUnignoredNames.length > 0) {
+      await this.ensureLocalGitExcludeEntries(wtPath, posixUnignoredNames);
     }
 
     if (created.length > 0) {

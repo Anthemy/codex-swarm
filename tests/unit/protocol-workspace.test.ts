@@ -673,7 +673,10 @@ describe("engine/workspace-manager", () => {
           instanceId: "author#1",
           logicalName: "author",
           strategy: "merge-no-ff",
-          acceptanceCmd: "Write-Error 'unit test failed'; exit 2"
+          acceptanceCmd:
+            process.platform === "win32"
+              ? "Write-Error 'unit test failed'; exit 2"
+              : "echo 'unit test failed' >&2; exit 2"
         })
       ).rejects.toMatchObject({
         code: "ACCEPTANCE_CMD_FAILED"
@@ -690,7 +693,10 @@ describe("engine/workspace-manager", () => {
         instanceId: "author#1",
         logicalName: "author",
         strategy: "merge-no-ff",
-        acceptanceCmd: "if (-not (Test-Path 'src/parser/feature.ts')) { exit 1 }; exit 0"
+        acceptanceCmd:
+          process.platform === "win32"
+            ? "if (-not (Test-Path 'src/parser/feature.ts')) { exit 1 }; exit 0"
+            : "test -f src/parser/feature.ts"
       });
 
       expect(mergeRes.acceptanceExitCode).toBe(0);
@@ -1069,7 +1075,9 @@ describe("engine/workspace-manager", () => {
         ],
         strategy: "merge-no-ff",
         acceptanceCmd:
-          "if (-not (Test-Path 'src/board.ts') -or -not (Test-Path 'src/timer.ts')) { exit 1 }; exit 0"
+          process.platform === "win32"
+            ? "if (-not (Test-Path 'src/board.ts') -or -not (Test-Path 'src/timer.ts')) { exit 1 }; exit 0"
+            : "test -f src/board.ts && test -f src/timer.ts"
       });
       expect(okBatch.acceptanceExitCode).toBe(0);
       expect(okBatch.merged).toHaveLength(2);

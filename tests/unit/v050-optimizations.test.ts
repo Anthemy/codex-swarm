@@ -18,6 +18,7 @@ import type {
   IWorkspaceManager,
   MemberRecord
 } from "../../src/shared/contracts.js";
+import { canonicalizePath } from "../../src/shared/paths.js";
 import { SwarmStore } from "../../src/store/swarm-store.js";
 
 function createFakeAppServer() {
@@ -71,6 +72,7 @@ function createFakeAuth(): IAuthTokenService {
 
 function createFakeWorkspaces(rootDir: string): IWorkspaceManager {
   return {
+    detectGitRepoRoot: async () => rootDir,
     resolveRepoRoot: () => rootDir,
     ensureCleanTarget: () => undefined,
     prepareWorkspace: async () => ({ workspacePath: rootDir, branchName: null, worktreePath: null }),
@@ -105,7 +107,7 @@ describe("v0.5.0 optimizations: compact wakeups, post_message piggyback, stall-s
   const cleanups: Array<() => Promise<void> | void> = [];
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-swarm-v050-"));
+    tmpDir = canonicalizePath(fs.mkdtempSync(path.join(os.tmpdir(), "codex-swarm-v050-")));
     dbPath = path.join(tmpDir, "state-v3.sqlite");
     store = new SwarmStore(dbPath);
     router = new MentionRouter(store);

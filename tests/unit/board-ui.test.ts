@@ -130,9 +130,15 @@ describe("Web board views", () => {
     // Real mouse click on backdrop left of drawer closes drawer
     expect(isDrawerBackdropClick({ target: drawer, detail: 1, clientX: 120 }, drawer)).toBe(true);
 
-    expect(formatElapsed(45_000)).toBe("45 秒");
-    expect(formatElapsed(125_000)).toBe("2 分 5 秒");
-    expect(formatElapsed(3_720_000)).toBe("1 小时 2 分");
+    const prevLocale = getLocale();
+    try {
+      setLocale("zh-CN", { persist: false });
+      expect(formatElapsed(45_000)).toBe("45 秒");
+      expect(formatElapsed(125_000)).toBe("2 分 5 秒");
+      expect(formatElapsed(3_720_000)).toBe("1 小时 2 分");
+    } finally {
+      setLocale(prevLocale, { persist: false });
+    }
   });
 
   it("preserves plan completion from completedMembers beyond the 100-msg window without leaking across generations", () => {

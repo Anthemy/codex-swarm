@@ -577,7 +577,9 @@ describe("Tier 3 Live codex.exe app-server E2E (Task 13, 0 LLM tokens)", () => {
           name: "author",
           strategy: "merge-no-ff",
           acceptance_cmd:
-            "if (-not (Test-Path -LiteralPath 'src/feature.ts')) { exit 1 }; $c = Get-Content -LiteralPath 'src/feature.ts' -Raw; if ($c -notmatch 'SHIPPED_VALUE = 42') { exit 2 }"
+            process.platform === "win32"
+              ? "if (-not (Test-Path -LiteralPath 'src/feature.ts')) { exit 1 }; $c = Get-Content -LiteralPath 'src/feature.ts' -Raw; if ($c -notmatch 'SHIPPED_VALUE = 42') { exit 2 }"
+              : "test -f src/feature.ts && grep -q 'SHIPPED_VALUE = 42' src/feature.ts"
         }
       });
       expect(mergeCall.result.isError).not.toBe(true);
@@ -888,7 +890,9 @@ describe("Tier 3 Live codex.exe app-server E2E (Task 13, 0 LLM tokens)", () => {
           names: ["board", "timer"],
           strategy: "merge-no-ff",
           acceptance_cmd:
-            "if (-not (Test-Path 'src/board.ts') -or -not (Test-Path 'src/timer.ts')) { exit 1 }; exit 0"
+            process.platform === "win32"
+              ? "if (-not (Test-Path 'src/board.ts') -or -not (Test-Path 'src/timer.ts')) { exit 1 }; exit 0"
+              : "test -f src/board.ts && test -f src/timer.ts"
         }
       });
       expect(batchMergeCall.result.isError).not.toBe(true);
