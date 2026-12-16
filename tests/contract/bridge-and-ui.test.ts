@@ -719,11 +719,16 @@ describe("SwarmWebServer HTTP/SSE/security routes & runTuiWatch (Task 9)", () =>
     const bodyBuf = Buffer.from(await okFrame.arrayBuffer());
     expect(bodyBuf.equals(h.pngBytes)).toBe(true);
 
-    // Relative .. traversal escaping repoRoot -> 403
+    // Relative .. traversal escaping repoRoot (both backslash and forward-slash forms) -> 403
     const relTraversal = await fetch(
       `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent("..\\outside-secret\\outside.png")}&token=${uiToken}`
     );
     expect(relTraversal.status).toBe(403);
+
+    const relForwardTraversal = await fetch(
+      `${baseUrl}/api/swarms/${h.swarmId}/frame?path=${encodeURIComponent("../outside-secret/outside.png")}&token=${uiToken}`
+    );
+    expect(relForwardTraversal.status).toBe(403);
 
     // Outside JSON file -> 403
     const outsideJsonRes = await fetch(

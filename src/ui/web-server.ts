@@ -868,7 +868,7 @@ export class SwarmWebServer {
 
     const resolvedCandidate = isWindowsOrPosixAbsolute(rawPath)
       ? path.resolve(rawPath)
-      : path.resolve(baseCwd, rawPath);
+      : path.resolve(baseCwd, rawPath.replace(/\\/g, "/"));
 
     if (!isPathWithinRoots(resolvedCandidate, allowedRoots)) {
       sendJson(res, 403, { error: "Path is outside allowed swarm roots" });
